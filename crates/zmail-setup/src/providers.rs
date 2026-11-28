@@ -5,8 +5,13 @@
 //! this module adds the rules around them that both frontends show.
 
 use zmail_autodiscover::{EmailAddress, Provider};
+use zmail_core::{NewAccount, ProtocolKind};
 
 use crate::google;
+
+/// What a provider that only takes OAuth2 (Microsoft 365) says when a
+/// password is refused.
+pub const OAUTH_ONLY_HELP: &str = "Microsoft 365 doesn't accept passwords from mail apps. Sign in with OAuth2 instead, with an OAuth client ID from your organisation.";
 
 /// Where to learn how to make an app password, for a provider that needs
 /// one: what to say, and the provider's help page.
@@ -71,6 +76,33 @@ pub fn provider_for_address(email: &EmailAddress) -> Option<Provider> {
     }
 }
 
+/// The provider an account belongs to, read from its servers
+/// (`imap.gmail.com` is Google's), or else from the consumer domain of its
+/// user name. A Google Workspace address on a company's own domain is
+/// found by its servers; one at a domain hosted elsewhere is not anyone's.
+pub fn provider_for_account(account: &NewAccount) -> Option<Provider> {
+    let incoming = match account.protocol {
+        ProtocolKind::Imap | ProtocolKind::Jmap => url::Url::parse(&account.endpoint)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned)),
+        ProtocolKind::Proton => None,
+    };
+    let outgoing = account
+        .outgoing
+        .as_ref()
+        .and_then(|outgoing| outgoing.host.clone());
+    incoming
+        .into_iter()
+        .chain(outgoing)
+        .find_map(|host| Provider::for_host(&host))
+        .or_else(|| {
+            EmailAddress::parse(&account.username)
+                .ok()
+                .as_ref()
+                .and_then(provider_for_address)
+        })
+}
+
 /// Whether `email` is at one of Proton's own domains, where the account
 /// is added by signing in to Proton rather than with server settings.
 /// Proton addresses on a custom domain can't be told apart this way; the
@@ -87,7 +119,26 @@ pub fn is_proton_address(email: &EmailAddress) -> bool {
 mod tests {
     use zmail_autodiscover::{EmailAddress, Provider};
 
-    use super::{app_password_help, is_proton_address, provider_for_address};
+    use zmail_core::{AuthKind, CachePolicySummary, NewAccount, OutgoingConfig, ProtocolKind};
+
+    use super::{app_password_help, is_proton_address, provider_for_account, provider_for_address};
+
+    fn account(endpoint: &str, smtp: &str, username: &str) -> NewAccount {
+        NewAccount {
+            display_name: username.to_owned(),
+            protocol: if endpoint.starts_with("https://") {
+                ProtocolKind::Jmap
+            } else {
+                ProtocolKind::Imap
+            },
+            auth: AuthKind::Password,
+            endpoint: endpoint.to_owned(),
+            username: username.to_owned(),
+            cache_policy: CachePolicySummary::performance_first(),
+            outgoing: Some(OutgoingConfig::smtp_default(smtp)),
+            identities: Vec::new(),
+        }
+    }
 
     fn address(text: &str) -> EmailAddress {
         EmailAddress::parse(text).expect("a valid address")
@@ -130,6 +181,53 @@ mod tests {
         assert!(is_proton_address(&address("jane@proton.me")));
         assert!(is_proton_address(&address("jane@pm.me")));
         assert!(!is_proton_address(&address("jane@notproton.me")));
+    }
+
+    #[test]
+    fn an_account_belongs_to_the_provider_its_servers_are() {
+        // A Workspace address on its own domain, by its servers.
+        assert_eq!(
+            provider_for_account(&account(
+                "imaps://imap.gmail.com:993",
+                "smtp.gmail.com",
+                "jane@example.com"
+            )),
+            Some(Provider::Google)
+        );
+        // The outgoing server is enough.
+        assert_eq!(
+            provider_for_account(&account(
+                "imaps://mail.example.com:993",
+                "smtp.office365.com",
+                "jane@example.com"
+            )),
+            Some(Provider::Microsoft365)
+        );
+        assert_eq!(
+            provider_for_account(&account(
+                "https://api.fastmail.com/jmap/session",
+                "",
+                "jane@example.com"
+            )),
+            Some(Provider::Fastmail)
+        );
+        // Else the consumer domain of the user name.
+        assert_eq!(
+            provider_for_account(&account(
+                "imaps://127.0.0.1:993",
+                "127.0.0.1",
+                "jane@icloud.com"
+            )),
+            Some(Provider::ICloud)
+        );
+        assert_eq!(
+            provider_for_account(&account(
+                "imaps://mail.example.com:993",
+                "mail.example.com",
+                "jane@example.com"
+            )),
+            None
+        );
     }
 
     #[test]

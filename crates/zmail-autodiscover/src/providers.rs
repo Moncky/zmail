@@ -127,18 +127,23 @@ impl Provider {
 
     /// Whether `host` is one of a built-in provider's servers.
     pub fn is_known_host(host: &str) -> bool {
+        Self::for_host(host).is_some()
+    }
+
+    /// The built-in provider whose own server `host` is (incoming or
+    /// outgoing), if any: `imap.gmail.com` is Google's. Only exact names
+    /// match.
+    pub fn for_host(host: &str) -> Option<Self> {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         Self::ALL
             .into_iter()
-            .flat_map(|provider| match provider.servers() {
+            .find(|provider| match provider.servers() {
                 Servers::Jmap(session_url) => url::Url::parse(session_url)
                     .ok()
                     .and_then(|url| url.host_str().map(str::to_owned))
-                    .into_iter()
-                    .collect::<Vec<_>>(),
-                Servers::ImapSmtp { imap, smtp } => vec![imap.0.to_owned(), smtp.0.to_owned()],
+                    .is_some_and(|known| known == host),
+                Servers::ImapSmtp { imap, smtp } => imap.0 == host || smtp.0 == host,
             })
-            .any(|known| known == host)
     }
 
     /// The provider whose mail servers `mx_host` belongs to, if any.
@@ -226,5 +231,35 @@ mod tests {
         assert_eq!(Provider::from_mx_host("notgoogle.com"), None);
         assert_eq!(Provider::from_mx_host("google.com.evil.example"), None);
         assert_eq!(Provider::from_mx_host("google.com"), None);
+    }
+
+    #[test]
+    fn server_hosts_name_their_provider() {
+        assert_eq!(Provider::for_host("imap.gmail.com"), Some(Provider::Google));
+        assert_eq!(
+            Provider::for_host("SMTP.Gmail.com."),
+            Some(Provider::Google)
+        );
+        assert_eq!(
+            Provider::for_host("outlook.office365.com"),
+            Some(Provider::Microsoft365)
+        );
+        assert_eq!(
+            Provider::for_host("api.fastmail.com"),
+            Some(Provider::Fastmail)
+        );
+        assert_eq!(
+            Provider::for_host("smtp.mail.me.com"),
+            Some(Provider::ICloud)
+        );
+        for other in [
+            "gmail.com",
+            "imap.gmail.com.evil.example",
+            "mail.example.com",
+        ] {
+            assert_eq!(Provider::for_host(other), None, "{other}");
+            assert!(!Provider::is_known_host(other), "{other}");
+        }
+        assert!(Provider::is_known_host("imap.mail.me.com"));
     }
 }

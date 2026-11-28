@@ -52,6 +52,11 @@ impl CancelSignIn {
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Relaxed);
     }
+
+    /// Whether [`Self::cancel`] was called, on this handle or a clone.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
 impl std::fmt::Debug for BrowserSignIn {
@@ -208,7 +213,9 @@ mod tests {
         let cancel = sign_in.canceller();
         let waiting = std::thread::spawn(move || sign_in.wait(Duration::from_secs(60)));
         std::thread::sleep(Duration::from_millis(200));
-        cancel.cancel();
+        assert!(!cancel.is_cancelled());
+        cancel.clone().cancel();
+        assert!(cancel.is_cancelled(), "every clone sees it");
         let error = waiting
             .join()
             .expect("the wait ends")
