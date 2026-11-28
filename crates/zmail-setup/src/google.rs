@@ -45,7 +45,7 @@ pub struct GuideStep {
     pub link: Option<(&'static str, &'static str)>,
 }
 
-/// The guide's steps in order. The last one happens in zmail.
+/// The guide's steps in order. The last one happens in Zmail.
 pub const GUIDE_STEPS: [GuideStep; 6] = [
     GuideStep {
         id: "project",
@@ -59,7 +59,7 @@ pub const GUIDE_STEPS: [GuideStep; 6] = [
     GuideStep {
         id: "branding",
         title: "Set up branding",
-        body: "In Google Auth Platform, choose Get started if it asks. Enter an app name, such as zmail, and your email address as the support and contact email.",
+        body: "In Google Auth Platform, choose Get started if it asks. Enter an app name, such as Zmail, and your email address as the support and contact email.",
         link: Some((
             "Open Branding",
             "https://console.cloud.google.com/auth/branding",
@@ -94,7 +94,7 @@ pub const GUIDE_STEPS: [GuideStep; 6] = [
     },
     GuideStep {
         id: "paste",
-        title: "Paste them into zmail",
+        title: "Paste them into Zmail",
         body: "Enter your Gmail address, the client ID and the client secret below, then continue. Google asks you to approve access in your browser.",
         link: None,
     },
@@ -198,7 +198,20 @@ mod tests {
                 );
             }
         }
-        assert!(GUIDE_STEPS[5].link.is_none(), "the last step is in zmail");
+        assert!(GUIDE_STEPS[5].link.is_none(), "the last step is in Zmail");
         assert!(GUIDE_STEPS[3].body.contains(super::MAIL_SCOPE));
+    }
+
+    #[test]
+    fn the_guide_names_zmail_with_a_capital() {
+        let texts = GUIDE_STEPS
+            .iter()
+            .flat_map(|step| [step.title, step.body])
+            .chain([super::TESTING_EXPIRY, super::EXPIRED_ADVICE]);
+        for text in texts {
+            assert!(!text.contains("zmail"), "{text}");
+        }
+        assert!(GUIDE_STEPS[1].body.contains("such as Zmail"));
+        assert_eq!(GUIDE_STEPS[5].title, "Paste them into Zmail");
     }
 }

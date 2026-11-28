@@ -49,8 +49,9 @@ use crate::widgets::{EllipsisExt, HoverExt, account_dot, icon};
 /// Share of a compact row the sender column takes.
 const COMPACT_SENDER_WIDTH: f32 = 0.3;
 
-/// Separates the subject from the snippet in a compact row.
-const COMPACT_SNIPPET_SEPARATOR: &str = " \u{2014} ";
+/// Separates the subject from the snippet in a compact row: a middle dot,
+/// as other one-line lists use, not a dash (the snippet is muted too).
+const COMPACT_SNIPPET_SEPARATOR: &str = " \u{00B7} ";
 
 /// What one message-list row shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -454,7 +455,7 @@ pub(crate) fn outbox_status(
                 .as_deref()
                 .is_some_and(is_interrupted_send) =>
         {
-            status("Sending interrupted \u{2014} check Sent", true, true)
+            status("Sending interrupted, check Sent", true, true)
         }
         OutboxJobState::Failed => status("Couldn\u{2019}t send", true, true),
         OutboxJobState::Retrying => {
@@ -465,9 +466,9 @@ pub(crate) fn outbox_status(
                 .map(|at| at.seconds_since(now.into()));
             let text = match wait {
                 Some(wait) if wait > 0 => {
-                    format!("Failed \u{2014} retrying in {}", short_duration(wait))
+                    format!("Failed, retrying in {}", short_duration(wait))
                 }
-                _ => "Failed \u{2014} retrying now".to_owned(),
+                _ => "Failed, retrying now".to_owned(),
             };
             OutboxStatus {
                 text,
@@ -695,7 +696,7 @@ fn compact_row(
         .child(trailing(&row, quick_actions, colors))
 }
 
-/// "Subject — snippet" as one text run, the snippet muted, so the line
+/// "Subject · snippet" as one text run, the snippet muted, so the line
 /// truncates as a whole.
 fn subject_and_snippet(row: &MessageRow, colors: &UiColors) -> StyledText {
     let snippet = row.snippet.trim();
@@ -1151,27 +1152,27 @@ mod tests {
         assert_eq!(text(OutboxJobState::Sending, None), "Sending\u{2026}");
         assert_eq!(
             text(OutboxJobState::Retrying, Some("2026-10-18T10:05:00Z")),
-            "Failed \u{2014} retrying in 5 min"
+            "Failed, retrying in 5 min"
         );
         assert_eq!(
             text(OutboxJobState::Retrying, Some("2026-10-18T10:04:01Z")),
-            "Failed \u{2014} retrying in 5 min",
+            "Failed, retrying in 5 min",
             "waits round up"
         );
         assert_eq!(
             text(OutboxJobState::Retrying, Some("2026-10-18T10:00:30Z")),
-            "Failed \u{2014} retrying in 30 sec"
+            "Failed, retrying in 30 sec"
         );
         assert_eq!(
             text(OutboxJobState::Retrying, Some("2026-10-18T12:00:00Z")),
-            "Failed \u{2014} retrying in 2 h"
+            "Failed, retrying in 2 h"
         );
         assert_eq!(
             text(OutboxJobState::Retrying, Some("2026-10-18T09:00:00Z")),
-            "Failed \u{2014} retrying now"
+            "Failed, retrying now"
         );
         assert_eq!(text(OutboxJobState::Failed, None), "Couldn\u{2019}t send");
-        // No state names, attempt counts or job ids.
+        // No state names, attempt counts, job ids or dashes.
         for state in [
             OutboxJobState::Queued,
             OutboxJobState::Sending,
@@ -1183,6 +1184,7 @@ mod tests {
                 !status.contains("attempt") && !status.contains('3'),
                 "{status}"
             );
+            assert!(!status.contains('\u{2014}'), "{status}");
         }
         let failed = outbox_status(&job(OutboxJobState::Failed, None), &now);
         assert!(failed.failed && failed.can_retry);
@@ -1218,7 +1220,7 @@ mod tests {
         let mut interrupted = job(OutboxJobState::Failed, None);
         interrupted.last_error_message = Some(zmail_core::INTERRUPTED_SEND_MESSAGE.to_owned());
         let status = outbox_status(&interrupted, &now);
-        assert_eq!(status.text, "Sending interrupted \u{2014} check Sent");
+        assert_eq!(status.text, "Sending interrupted, check Sent");
         assert!(status.failed && status.can_retry);
         assert!(!status.needs_reauth && status.key_change.is_none());
         let row = MessageRow::outbox_job("row".into(), &interrupted, None, &now, HourCycle::H24);
