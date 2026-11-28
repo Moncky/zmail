@@ -192,9 +192,9 @@ pub fn oauth_secret_placeholder(provider: Option<Provider>) -> &'static str {
 // Security choices
 // ---------------------------------------------------------------------------
 
-/// The security choices the IMAP Select offers. zmail's IMAP client speaks
-/// implicit TLS or cleartext, not STARTTLS.
-pub const IMAP_SECURITY: [Security; 2] = [Security::Tls, Security::None];
+/// The security choices the IMAP Select offers, best first: implicit TLS,
+/// STARTTLS (never falling back to clear text, #225), then none.
+pub const IMAP_SECURITY: [Security; 3] = [Security::Tls, Security::StartTls, Security::None];
 
 /// The security choices the SMTP Select offers.
 pub const SMTP_SECURITY: [Security; 3] = [Security::Tls, Security::StartTls, Security::None];
@@ -632,13 +632,6 @@ fn validate_servers(form: &AccountFormValues, errors: &mut Vec<(AccountField, St
                     "Enter a port number, for example 993.".to_owned(),
                 ));
             }
-            if !IMAP_SECURITY.contains(&form.imap_security) {
-                errors.push((
-                    AccountField::ImapSecurity,
-                    "Zmail can't use STARTTLS for IMAP yet. Choose TLS (usually port 993)."
-                        .to_owned(),
-                ));
-            }
             if require(
                 errors,
                 AccountField::SmtpHost,
@@ -804,10 +797,12 @@ pub(crate) fn server_settings(
         ),
         ProtocolKind::Imap => {
             let host = form.imap_host.trim();
+            // `imap://` stays clear text, as it was before STARTTLS was
+            // offered, so accounts stored then mean what they did.
             let scheme = match form.imap_security {
                 Security::Tls => "imaps",
+                Security::StartTls => "imap+starttls",
                 Security::None => "imap",
-                Security::StartTls => bail!("Zmail can't use STARTTLS for IMAP yet"),
             };
             let endpoint = format!("{scheme}://{host}:{}", parse_port(&form.imap_port)?);
             let username = or_default(&form.imap_username, default_username);
@@ -870,8 +865,9 @@ mod tests {
     use zmail_core::{AuthKind, ProtocolKind, SubmissionSecurity};
 
     use super::{
-        AccountField, AccountFormValues, AccountSetupSecret, Check, build_account_from_form,
-        oauth_secret_label, oauth_secret_placeholder, oauth_secret_required, validate_account_form,
+        AccountField, AccountFormValues, AccountSetupSecret, Check, IMAP_SECURITY,
+        build_account_from_form, oauth_secret_label, oauth_secret_placeholder,
+        oauth_secret_required, validate_account_form,
     };
 
     fn fields(errors: &[(AccountField, String)]) -> Vec<AccountField> {
@@ -950,17 +946,26 @@ mod tests {
         );
     }
 
+    /// STARTTLS is offered for IMAP, after TLS, and is not cleartext: it
+    /// needs no opt-in, and the account stores it as `imap+starttls://`
+    /// (#225).
     #[test]
-    fn imap_starttls_is_refused() {
-        let form = AccountFormValues {
-            imap_security: Security::StartTls,
-            ..imap_form()
-        };
+    fn imap_starttls_is_offered_and_needs_no_cleartext_opt_in() {
         assert_eq!(
-            fields(&validate_account_form(&form, Check::All)),
-            [AccountField::ImapSecurity]
+            IMAP_SECURITY.as_slice(),
+            [Security::Tls, Security::StartTls, Security::None].as_slice()
         );
-        assert!(build_account_from_form(&form).is_err());
+        let mut form = imap_form();
+        form.set_imap_security(Security::StartTls);
+        assert_eq!(form.imap_port, "143", "the usual port follows");
+        assert!(!form.uses_cleartext());
+        assert!(
+            validate_account_form(&form, Check::All).is_empty(),
+            "{:?}",
+            validate_account_form(&form, Check::All)
+        );
+        let (account, _) = build_account_from_form(&form).expect("valid form");
+        assert_eq!(account.endpoint, "imap+starttls://imap.example.com:143");
     }
 
     #[test]

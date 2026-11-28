@@ -23,7 +23,7 @@ const ISPDB_BASE: &str = "https://autoconfig.thunderbird.net/v1.1/";
 /// The servers an autoconfig file offers that zmail can use.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Autoconfig {
-    /// The best IMAP server: implicit TLS with a password or OAuth2.
+    /// The best IMAP server: implicit TLS, then STARTTLS.
     pub imap: Option<ServerSettings>,
     /// The best SMTP server: implicit TLS, then STARTTLS.
     pub smtp: Option<ServerSettings>,
@@ -98,24 +98,16 @@ pub fn parse(bytes: &[u8], email: &EmailAddress) -> Result<Autoconfig, ParseErro
         }
     }
 
-    // IMAP: implicit TLS only; zmail's IMAP client has no STARTTLS.
-    config.imap = imap
-        .iter()
-        .find(|server| server.security == Security::Tls)
-        .cloned();
-    if config.imap.is_none()
-        && imap
-            .iter()
-            .any(|server| server.security == Security::StartTls)
-    {
-        config
-            .skipped
-            .push("the IMAP server only offers STARTTLS, which zmail doesn't support yet".into());
-    }
-    config.smtp = [Security::Tls, Security::StartTls]
-        .into_iter()
-        .find_map(|security| smtp.iter().find(|server| server.security == security))
-        .cloned();
+    // Implicit TLS first, then STARTTLS, whichever order the file lists
+    // them in (RFC 8314 section 3).
+    let best = |servers: &[ServerSettings]| {
+        [Security::Tls, Security::StartTls]
+            .into_iter()
+            .find_map(|security| servers.iter().find(|server| server.security == security))
+            .cloned()
+    };
+    config.imap = best(&imap);
+    config.smtp = best(&smtp);
     Ok(config)
 }
 
@@ -322,18 +314,45 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_starttls_for_smtp_but_not_for_imap() {
+    fn falls_back_to_starttls_for_imap_and_smtp() {
         let config = parse(include_bytes!("../fixtures/starttls-only.xml"), &email())
             .expect("fixture parses");
-        assert_eq!(config.imap, None);
+        assert_eq!(
+            config
+                .imap
+                .map(|imap| (imap.host, imap.port, imap.security)),
+            Some(("mail.example.com".into(), 143, Security::StartTls))
+        );
         assert_eq!(
             config.smtp.map(|smtp| (smtp.port, smtp.security)),
             Some((587, Security::StartTls))
         );
-        assert!(
-            config.skipped.iter().any(|note| note.contains("STARTTLS")),
-            "{:?}",
-            config.skipped
+        assert!(config.skipped.is_empty(), "{:?}", config.skipped);
+    }
+
+    /// RFC 8314 section 3: implicit TLS ranks above STARTTLS, whichever
+    /// the file lists first.
+    #[test]
+    fn prefers_implicit_tls_over_starttls_for_imap() {
+        let file = br#"<?xml version="1.0" encoding="UTF-8"?>
+<clientConfig version="1.1">
+  <emailProvider id="example.com">
+    <incomingServer type="imap">
+      <hostname>imap.example.com</hostname>
+      <port>143</port>
+      <socketType>STARTTLS</socketType>
+    </incomingServer>
+    <incomingServer type="imap">
+      <hostname>imap.example.com</hostname>
+      <port>993</port>
+      <socketType>SSL</socketType>
+    </incomingServer>
+  </emailProvider>
+</clientConfig>"#;
+        let config = parse(file, &email()).expect("parses");
+        assert_eq!(
+            config.imap.map(|imap| (imap.port, imap.security)),
+            Some((993, Security::Tls))
         );
     }
 

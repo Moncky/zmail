@@ -1,6 +1,6 @@
 //! [`crate::Step::HostnameGuess`]: the last resort, which tries the server
 //! names most providers use (`imap.`, `smtp.` and `mail.<domain>`) on the
-//! standard TLS ports.
+//! standard ports: implicit TLS first, then STARTTLS.
 //!
 //! A port that accepts a TCP connection is only a hint; the UI shows the
 //! result as a guess for the user to check, and the first sign-in proves it.
@@ -48,13 +48,15 @@ impl PortProbe for TcpProbe {
     }
 }
 
-/// The IMAP candidates, best first. Implicit TLS only: zmail's IMAP client
-/// has no STARTTLS.
+/// The IMAP candidates, best first: implicit TLS on 993 (RFC 8314), then
+/// STARTTLS on 143, for each name.
 fn imap_candidates(domain: &str) -> Vec<(String, u16, Security)> {
-    vec![
-        (format!("imap.{domain}"), 993, Security::Tls),
-        (format!("mail.{domain}"), 993, Security::Tls),
-    ]
+    let mut candidates = Vec::new();
+    for host in [format!("imap.{domain}"), format!("mail.{domain}")] {
+        candidates.push((host.clone(), 993, Security::Tls));
+        candidates.push((host, 143, Security::StartTls));
+    }
+    candidates
 }
 
 /// The SMTP submission candidates, best first: implicit TLS on 465
@@ -151,6 +153,36 @@ mod tests {
         assert_eq!(
             (smtp.host.as_str(), smtp.port, smtp.security),
             ("smtp.example.com", 587, Security::StartTls)
+        );
+    }
+
+    #[test]
+    fn imap_falls_back_to_starttls_on_143_after_implicit_tls_on_the_same_host() {
+        let email = EmailAddress::parse("me@example.com").expect("valid address");
+        let imap = |open: &[(&'static str, u16)]| {
+            let probe = Open(open.iter().copied().collect());
+            let findings = hostname_step(&email, &probe).expect("the step never fails");
+            findings
+                .imap
+                .map(|imap| (imap.value.host, imap.value.port, imap.value.security))
+        };
+        assert_eq!(
+            imap(&[("imap.example.com", 143)]),
+            Some(("imap.example.com".to_owned(), 143, Security::StartTls))
+        );
+        // Implicit TLS on the same host first (RFC 8314).
+        assert_eq!(
+            imap(&[("imap.example.com", 143), ("imap.example.com", 993)]),
+            Some(("imap.example.com".to_owned(), 993, Security::Tls))
+        );
+        // The dedicated name first, as for SMTP.
+        assert_eq!(
+            imap(&[("imap.example.com", 143), ("mail.example.com", 993)]),
+            Some(("imap.example.com".to_owned(), 143, Security::StartTls))
+        );
+        assert_eq!(
+            imap(&[("mail.example.com", 143)]),
+            Some(("mail.example.com".to_owned(), 143, Security::StartTls))
         );
     }
 
