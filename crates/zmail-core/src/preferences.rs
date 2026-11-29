@@ -4,10 +4,11 @@
 //! should survive a restart: theme mode, list density, reading-pane
 //! position, pane widths, sidebar state, the last open mailbox, the keymap,
 //! the undo-send delay, motion, the text size, how HTML mail shows,
-//! new-mail notifications and background indexing. The terminal UI keeps its
-//! own settings in it too ([`TerminalPreferences`]). `zmail-store` persists it
-//! as JSON in the local store's `app_settings` table, next to the rest of
-//! the app's state.
+//! new-mail notifications, background indexing and privacy mode
+//! ([`PrivacyPreferences`], which both frontends share). The terminal UI
+//! keeps its own settings in it too ([`TerminalPreferences`]).
+//! `zmail-store` persists it as JSON in the local store's `app_settings`
+//! table, next to the rest of the app's state.
 //!
 //! Loading is deliberately forgiving so a preferences record can never stop
 //! the app from starting:
@@ -191,6 +192,28 @@ impl Default for NotificationPreferences {
     }
 }
 
+/// Privacy mode (#501, ADR 0010), shared by the desktop app and the
+/// terminal UI: while it is on, only the selected conversation shows its
+/// sender, subject and preview.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrivacyPreferences {
+    /// Whether privacy mode was on when Zmail last changed it; it stays on
+    /// across a restart.
+    #[serde(deserialize_with = "lenient")]
+    pub on: bool,
+    /// Start in privacy mode whatever it was when Zmail quit.
+    #[serde(deserialize_with = "lenient")]
+    pub start_on: bool,
+}
+
+impl PrivacyPreferences {
+    /// Whether a frontend that starts now starts in privacy mode.
+    pub fn starts_on(&self) -> bool {
+        self.on || self.start_on
+    }
+}
+
 /// Which clipboard the terminal UI's OSC 52 copy writes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -332,6 +355,9 @@ pub struct UiPreferences {
     /// The terminal UI's settings.
     #[serde(deserialize_with = "lenient")]
     pub terminal: TerminalPreferences,
+    /// Privacy mode, in both frontends.
+    #[serde(deserialize_with = "lenient")]
+    pub privacy: PrivacyPreferences,
 }
 
 impl Default for UiPreferences {
@@ -354,6 +380,7 @@ impl Default for UiPreferences {
             motion: MotionMode::default(),
             text_size_percent: DEFAULT_TEXT_SIZE,
             terminal: TerminalPreferences::default(),
+            privacy: PrivacyPreferences::default(),
         }
     }
 }
@@ -487,6 +514,10 @@ mod tests {
                 ascii: true,
                 external_editor: true,
             },
+            privacy: PrivacyPreferences {
+                on: true,
+                start_on: true,
+            },
         }
     }
 
@@ -553,6 +584,20 @@ mod tests {
         assert_eq!(prefs.copy_clipboard, CopyClipboard::Primary);
         assert!(!prefs.bell);
         assert_eq!(prefs.copy_command, None);
+    }
+
+    #[test]
+    fn privacy_mode_is_off_by_default_and_falls_back_one_by_one() {
+        let prefs = UiPreferences::default().privacy;
+        assert!(!prefs.on && !prefs.start_on);
+        assert!(!prefs.starts_on());
+        let prefs = UiPreferences::from_json(r#"{"privacy":{"on":"yes","start_on":true}}"#).privacy;
+        assert!(!prefs.on, "a bad value keeps it off");
+        assert!(prefs.start_on);
+        // Either switch starts a session in it.
+        for (on, start_on) in [(true, false), (false, true), (true, true)] {
+            assert!(PrivacyPreferences { on, start_on }.starts_on());
+        }
     }
 
     #[test]

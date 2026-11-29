@@ -97,6 +97,9 @@ pub(crate) enum FixtureView {
     /// The seeded inbox with its three newest threads selected, showing
     /// the bulk action bar and the reader's selection count.
     MultiSelect,
+    /// The reader on the seeded inbox in privacy mode (ADR 0010): the
+    /// open conversation shows, every other row shows placeholder bars.
+    PrivacyMode,
     /// A conversation in the Trash, with the question before deleting it
     /// for good.
     DeleteForGood,
@@ -257,6 +260,7 @@ impl FixtureView {
             "sidebar" => Self::Sidebar,
             "accounts" => Self::Accounts,
             "multi-select" => Self::MultiSelect,
+            "privacy-mode" => Self::PrivacyMode,
             "delete-for-good" => Self::DeleteForGood,
             "search" => Self::Search,
             "search-filters" => Self::SearchFilters,
@@ -507,6 +511,12 @@ pub(crate) fn seed(store: &LocalStore, view: FixtureView, now: u64) -> Result<In
         }
         FixtureView::Sidebar => InitialView::Sidebar,
         FixtureView::MultiSelect => InitialView::MultiSelect,
+        FixtureView::PrivacyMode => {
+            store
+                .update_ui_preferences(|preferences| preferences.privacy.on = true)
+                .context("failed to save the fixture privacy mode")?;
+            InitialView::Thread(thread_id(store, account_id, "inbox", "Q4 roadmap review")?)
+        }
         FixtureView::DeleteForGood => {
             let thread = thread_id(store, account_id, "inbox", "Q4 roadmap review")?;
             store.delete_thread(thread)?;
@@ -1759,6 +1769,7 @@ mod tests {
             "sidebar",
             "accounts",
             "multi-select",
+            "privacy-mode",
             "delete-for-good",
             "search",
             "search-filters",
@@ -2291,6 +2302,23 @@ mod tests {
         let (store, initial_view) = seeded(FixtureView::MultiSelect)?;
         assert_eq!(initial_view, InitialView::MultiSelect);
         assert_eq!(store.list_accounts()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn privacy_mode_opens_the_reader_with_privacy_mode_on() -> Result<()> {
+        let (store, initial_view) = seeded(FixtureView::PrivacyMode)?;
+        let InitialView::Thread(thread) = initial_view else {
+            panic!("the reader opens, not {initial_view:?}");
+        };
+        let account = store.list_accounts()?.remove(0);
+        assert_eq!(
+            thread,
+            thread_id(&store, account.id, "inbox", "Q4 roadmap review")?
+        );
+        assert!(store.ui_preferences()?.privacy.on);
+        let (store, _) = seeded(FixtureView::Reader)?;
+        assert!(!store.ui_preferences()?.privacy.on);
         Ok(())
     }
 
