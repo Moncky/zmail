@@ -222,6 +222,13 @@ const SERVER: Opt = Opt {
     value: None,
     help: "Also ask the server about mail not indexed yet",
 };
+/// Taken by the commands that list or print what the store holds
+/// ([`json_commands`]).
+const JSON: Opt = Opt {
+    name: "--json",
+    value: None,
+    help: "Print one JSON document for scripts (unstable)",
+};
 const ALLOW_CLEARTEXT: Opt = Opt {
     name: "--allow-cleartext",
     value: None,
@@ -263,7 +270,7 @@ pub(crate) static COMMANDS: &[Spec] = &[
         args: &["ACCOUNT"],
         required: 1,
         rest: false,
-        options: &[],
+        options: &[JSON],
         summary: "List an account's mailboxes and their ids",
         details: "`move` takes a mailbox's id, role or name.",
         group: Group::Mail,
@@ -275,7 +282,7 @@ pub(crate) static COMMANDS: &[Spec] = &[
         args: &["ACCOUNT", "QUERY"],
         required: 2,
         rest: true,
-        options: &[SERVER],
+        options: &[SERVER, JSON],
         summary: "Search an account's mail",
         details: "QUERY is the search text, such as `from:ada invoice`. Put `--` before \
                   query words that start with `--`.",
@@ -310,7 +317,7 @@ pub(crate) static COMMANDS: &[Spec] = &[
         args: &["THREAD"],
         required: 1,
         rest: false,
-        options: &[],
+        options: &[JSON],
         summary: "Print a conversation",
         details: "",
         group: Group::Mail,
@@ -322,7 +329,7 @@ pub(crate) static COMMANDS: &[Spec] = &[
         args: &["THREAD"],
         required: 1,
         rest: false,
-        options: &[],
+        options: &[JSON],
         summary: "List a conversation's attachments",
         details: "",
         group: Group::Mail,
@@ -481,7 +488,7 @@ pub(crate) static COMMANDS: &[Spec] = &[
         args: &["ACCOUNT"],
         required: 0,
         rest: false,
-        options: &[],
+        options: &[JSON],
         summary: "List drafts",
         details: "",
         group: Group::Writing,
@@ -493,7 +500,7 @@ pub(crate) static COMMANDS: &[Spec] = &[
         args: &["DRAFT"],
         required: 1,
         rest: false,
-        options: &[],
+        options: &[JSON],
         summary: "Print a draft",
         details: "",
         group: Group::Writing,
@@ -546,7 +553,7 @@ pub(crate) static COMMANDS: &[Spec] = &[
         args: &["ACCOUNT"],
         required: 0,
         rest: false,
-        options: &[],
+        options: &[JSON],
         summary: "List the outbox's jobs",
         details: "",
         group: Group::Writing,
@@ -603,7 +610,7 @@ pub(crate) static COMMANDS: &[Spec] = &[
         args: &[],
         required: 0,
         rest: false,
-        options: &[],
+        options: &[JSON],
         summary: "List accounts",
         details: "",
         group: Group::Accounts,
@@ -695,7 +702,7 @@ pub(crate) static COMMANDS: &[Spec] = &[
         args: &["ACCOUNT"],
         required: 0,
         rest: false,
-        options: &[],
+        options: &[JSON],
         summary: "List changes the server kept refusing",
         details: "",
         group: Group::Accounts,
@@ -858,6 +865,21 @@ pub(crate) static COMMANDS: &[Spec] = &[
     },
 ];
 
+/// The commands that take `option`, joined with commas.
+fn commands_taking(option: &Opt) -> String {
+    COMMANDS
+        .iter()
+        .filter(|spec| spec.available && spec.takes(option.name))
+        .map(|spec| spec.name)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The commands that take `--json`, for the messages and the help.
+fn json_commands() -> String {
+    commands_taking(&JSON)
+}
+
 /// The command named `name`.
 pub(crate) fn find(name: &str) -> Option<&'static Spec> {
     COMMANDS.iter().find(|spec| spec.name == name)
@@ -946,12 +968,13 @@ impl Args {
                 if name == FORCE.name {
                     return Err(args.error(format!(
                         "--force is for the commands that sync or send ({})",
-                        COMMANDS
-                            .iter()
-                            .filter(|spec| spec.takes(FORCE.name))
-                            .map(|spec| spec.name)
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                        commands_taking(&FORCE)
+                    )));
+                }
+                if name == JSON.name {
+                    return Err(args.error(format!(
+                        "--json is for the commands that list or print ({})",
+                        json_commands()
                     )));
                 }
                 return Err(args.error(format!("{} takes no option {name:?}", spec.name)));
@@ -1034,9 +1057,20 @@ impl Args {
     }
 }
 
+/// The options any command may take that change how it runs, not what it
+/// does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Flags {
+    /// `--force`: run beside another Zmail that syncs the store.
+    pub(crate) force: bool,
+    /// `--json`: print one JSON document instead of text, and an error as
+    /// JSON on standard error.
+    pub(crate) json: bool,
+}
+
 /// Parses the command line after the program's name: the command, and
-/// whether `--force` was given.
-pub(crate) fn parse(args: Vec<String>) -> Result<(Command, bool), UsageError> {
+/// whether `--force` and `--json` were given.
+pub(crate) fn parse(args: Vec<String>) -> Result<(Command, Flags), UsageError> {
     let options_end = args
         .iter()
         .position(|arg| arg == "--")
@@ -1048,10 +1082,10 @@ pub(crate) fn parse(args: Vec<String>) -> Result<(Command, bool), UsageError> {
     {
         // Help wins wherever it is: `rotate-key --help` must never rotate.
         let spec = before_options_end.iter().find_map(|arg| find(arg));
-        return Ok((Command::Help(spec), false));
+        return Ok((Command::Help(spec), Flags::default()));
     }
     let Some(name) = args.first() else {
-        return Ok((Command::Gui, false));
+        return Ok((Command::Gui, Flags::default()));
     };
     match name.as_str() {
         "help" => {
@@ -1068,7 +1102,7 @@ pub(crate) fn parse(args: Vec<String>) -> Result<(Command, bool), UsageError> {
                     None,
                 ));
             }
-            return Ok((Command::Help(spec), false));
+            return Ok((Command::Help(spec), Flags::default()));
         }
         "--version" | "-V" => {
             if let Some(extra) = args.get(1) {
@@ -1077,7 +1111,7 @@ pub(crate) fn parse(args: Vec<String>) -> Result<(Command, bool), UsageError> {
                     None,
                 ));
             }
-            return Ok((Command::Version, false));
+            return Ok((Command::Version, Flags::default()));
         }
         // The system's mail link handler: `zmail-app mailto:...`.
         url if url.starts_with("mailto:") => {
@@ -1087,7 +1121,7 @@ pub(crate) fn parse(args: Vec<String>) -> Result<(Command, bool), UsageError> {
                     None,
                 ));
             }
-            return Ok((Command::Mailto(url.to_owned()), false));
+            return Ok((Command::Mailto(url.to_owned()), Flags::default()));
         }
         _ => {}
     }
@@ -1101,7 +1135,13 @@ pub(crate) fn parse(args: Vec<String>) -> Result<(Command, bool), UsageError> {
     }
     let args = Args::collect(spec, &args[1..])?;
     let command = (spec.build)(&args)?;
-    Ok((command, args.flag(FORCE.name)))
+    Ok((
+        command,
+        Flags {
+            force: args.flag(FORCE.name),
+            json: args.flag(JSON.name),
+        },
+    ))
 }
 
 /// The column the help's descriptions start at.
@@ -1139,6 +1179,18 @@ pub(crate) fn general_help() -> String {
          part and leave the syncing and sending to that Zmail. --force runs them\n\
          here anyway, beside it.\n",
     );
+    help.push_str(&format!(
+        "\n{}\n",
+        wrap(
+            &format!(
+                "--json prints one JSON document for scripts, and an error as JSON on \
+                 standard error. The commands that take it: {}. Its format is unstable \
+                 while Zmail is alpha.",
+                json_commands()
+            ),
+            76
+        )
+    ));
     help
 }
 
@@ -1197,7 +1249,17 @@ mod tests {
         line.split_whitespace().map(str::to_owned).collect()
     }
 
-    fn parse_line(line: &str) -> Result<(Command, bool), UsageError> {
+    /// No `--force`, no `--json`.
+    const PLAIN: Flags = Flags {
+        force: false,
+        json: false,
+    };
+    const FORCED: Flags = Flags {
+        force: true,
+        json: false,
+    };
+
+    fn parse_line(line: &str) -> Result<(Command, Flags), UsageError> {
         parse(args(line))
     }
 
@@ -1240,7 +1302,7 @@ mod tests {
                     format!("{} {help} 1 2 3", spec.name),
                 ] {
                     match parse_line(&line) {
-                        Ok((Command::Help(Some(shown)), false)) => {
+                        Ok((Command::Help(Some(shown)), PLAIN)) => {
                             assert_eq!(shown.name, spec.name, "{line:?}")
                         }
                         _ => panic!("{line:?} is not the command's help"),
@@ -1250,11 +1312,11 @@ mod tests {
         }
         assert!(matches!(
             parse_line("--help"),
-            Ok((Command::Help(None), false))
+            Ok((Command::Help(None), PLAIN))
         ));
         assert!(matches!(
             parse_line("help empty-trash"),
-            Ok((Command::Help(Some(spec)), false)) if spec.name == "empty-trash"
+            Ok((Command::Help(Some(spec)), PLAIN)) if spec.name == "empty-trash"
         ));
         // The cases from the audit, by name.
         for line in [
@@ -1331,23 +1393,86 @@ mod tests {
         assert!(refused("-V extra").contains("unexpected argument"));
         assert!(refused("--frobnicate").contains("unknown command"));
         assert!(refused("frobnicate").contains("unknown command"));
-        assert!(matches!(parse(Vec::new()), Ok((Command::Gui, false))));
+        assert!(matches!(parse(Vec::new()), Ok((Command::Gui, PLAIN))));
     }
 
     #[test]
     fn force_is_taken_by_the_commands_that_sync_or_send_only() {
-        let (command, force) = parse_line("sync --force all").expect("it parses");
+        let (command, flags) = parse_line("sync --force all").expect("it parses");
         assert!(matches!(command, Command::Sync(None)));
-        assert!(force);
-        let (command, force) = parse_line("process-outbox 3 --force").expect("it parses");
+        assert_eq!(flags, FORCED);
+        let (command, flags) = parse_line("process-outbox 3 --force").expect("it parses");
         assert!(matches!(command, Command::ProcessOutbox(Some(3))));
-        assert!(force);
-        let (command, force) = parse_line("sync 2").expect("it parses");
+        assert_eq!(flags, FORCED);
+        let (command, flags) = parse_line("sync 2").expect("it parses");
         assert!(matches!(command, Command::Sync(Some(2))));
-        assert!(!force);
+        assert_eq!(flags, PLAIN);
         // Reading the store needs no lock, so there is nothing to force.
         assert!(refused("list-accounts --force").contains("--force is for the commands"));
         assert!(refused("search 1 --force invoice").contains("--force is for the commands"));
+    }
+
+    /// The commands that list or print what the store holds (#468).
+    const JSON_COMMANDS: [&str; 9] = [
+        "list-accounts",
+        "mailboxes",
+        "search",
+        "read",
+        "attachments",
+        "drafts",
+        "draft",
+        "outbox",
+        "dead-ops",
+    ];
+
+    #[test]
+    fn json_is_taken_by_the_listing_commands_only() {
+        for spec in COMMANDS.iter().filter(|spec| spec.available) {
+            let line = format!("{} --json", minimal_line(spec));
+            let own_help = command_help(spec);
+            if JSON_COMMANDS.contains(&spec.name) {
+                let (_, flags) = parse_line(&line)
+                    .unwrap_or_else(|error| panic!("{line:?} is refused: {}", error.message()));
+                assert_eq!(
+                    flags,
+                    Flags {
+                        force: false,
+                        json: true
+                    },
+                    "{line}"
+                );
+                assert!(own_help.contains("\n  --json "), "{own_help}");
+                assert!(spec.usage().contains("[--json]"), "{}", spec.usage());
+            } else {
+                let error = refused(&line);
+                assert!(
+                    error.starts_with("--json is for the commands"),
+                    "{line}: {error}"
+                );
+                for name in JSON_COMMANDS {
+                    assert!(error.contains(name), "{error}");
+                }
+                assert!(!own_help.contains("--json"), "{own_help}");
+            }
+        }
+        // Wherever it is on the line, before `--`.
+        let Ok((Command::Search { query, .. }, flags)) =
+            parse_line("search --json 3 from:ada invoice")
+        else {
+            panic!("search parses");
+        };
+        assert_eq!(query, "from:ada invoice");
+        assert!(flags.json);
+        let Ok((Command::Search { query, .. }, flags)) = parse_line("search 3 -- --json") else {
+            panic!("search parses");
+        };
+        assert_eq!(query, "--json");
+        assert!(!flags.json);
+        assert!(refused("read 4 --json --json").contains("given twice"));
+        assert!(refused("read 4 --json=yes").contains("takes no value"));
+        // The general help says which commands take it.
+        let help = general_help();
+        assert!(help.contains("--json"), "{help}");
     }
 
     #[test]
@@ -1388,7 +1513,7 @@ mod tests {
                     account_id: 2,
                     yes: false
                 },
-                false
+                PLAIN
             ))
         ));
         assert!(matches!(
@@ -1398,7 +1523,7 @@ mod tests {
                     account_id: 2,
                     yes: true
                 },
-                true
+                FORCED
             ))
         ));
         assert!(matches!(
@@ -1408,7 +1533,7 @@ mod tests {
                     protocol: ProtocolKind::Imap,
                     allow_cleartext: true
                 },
-                false
+                PLAIN
             ))
         ));
         assert!(matches!(

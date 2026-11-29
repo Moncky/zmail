@@ -60,7 +60,7 @@ fn main() -> ExitCode {
             }
         }
     }
-    let (command, force) = match cli::parse(args) {
+    let (command, flags) = match cli::parse(args) {
         Ok(parsed) => parsed,
         Err(error) => {
             eprintln!("{error}");
@@ -70,8 +70,13 @@ fn main() -> ExitCode {
     if !command.opens_a_window() {
         hardening::make_undumpable();
     }
-    match run(command, force) {
+    match run(command, flags) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(error) if flags.json => {
+            // `{"error": "…"}`, escaped like the rest of the JSON.
+            let _ = output::json::write_error(&mut io::stderr().lock(), &error);
+            ExitCode::FAILURE
+        }
         Err(error) => {
             // The chain on one line; it can quote a server or mail.
             eprintln!("Error: {}", output::text(&format!("{error:#}")));
@@ -93,7 +98,13 @@ impl Command {
     }
 }
 
-fn run(command: Command, force: bool) -> Result<()> {
+fn run(command: Command, flags: cli::Flags) -> Result<()> {
+    let force = flags.force;
+    let format = if flags.json {
+        output::Format::Json
+    } else {
+        output::Format::Text
+    };
     match command {
         Command::Gui => launch_gui(None),
         Command::Help(spec) => {
@@ -124,16 +135,16 @@ fn run(command: Command, force: bool) -> Result<()> {
             protocol,
             allow_cleartext,
         } => account_setup::add_account(protocol, allow_cleartext, force),
-        Command::ListAccounts => list_accounts(),
+        Command::ListAccounts => list_accounts(format),
         Command::Sync(account_id) => sync_accounts(account_id, force),
         Command::Search {
             account_id,
             query,
             server,
-        } => search_threads(account_id, &query, server),
+        } => search_threads(account_id, &query, server, format),
         Command::IndexAccount(account_id) => index_account(account_id, force),
-        Command::ReadThread(thread_id) => read_thread(thread_id),
-        Command::ListAttachments(thread_id) => list_attachments(thread_id),
+        Command::ReadThread(thread_id) => read_thread(thread_id, format),
+        Command::ListAttachments(thread_id) => list_attachments(thread_id, format),
         Command::SaveAttachment {
             attachment_id,
             destination,
@@ -142,14 +153,14 @@ fn run(command: Command, force: bool) -> Result<()> {
         Command::FlagThread(thread_id, flagged) => flag_thread(thread_id, flagged),
         Command::MarkThreadRead(thread_id, read) => mark_thread_read(thread_id, read),
         Command::MoveThread(thread_id, mailbox) => move_thread(thread_id, &mailbox),
-        Command::ListMailboxes(account_id) => list_mailboxes(account_id),
+        Command::ListMailboxes(account_id) => list_mailboxes(account_id, format),
         Command::ArchiveThread(thread_id) => archive_thread(thread_id),
         Command::DeleteThread { thread_id, yes } => delete_thread(thread_id, yes),
         Command::Compose(account_id, identity_id) => compose_draft(account_id, identity_id, force),
-        Command::ListDrafts(account_id) => list_drafts(account_id),
-        Command::ShowDraft(draft_id) => show_draft(draft_id),
+        Command::ListDrafts(account_id) => list_drafts(account_id, format),
+        Command::ShowDraft(draft_id) => show_draft(draft_id, format),
         Command::SendDraft(draft_id) => send_draft(draft_id, force),
-        Command::ListOutbox(account_id) => list_outbox(account_id),
+        Command::ListOutbox(account_id) => list_outbox(account_id, format),
         Command::RetryOutbox(job_id) => retry_outbox_job(job_id, force),
         Command::AddAttachment(draft_id, path) => add_attachment(draft_id, &path),
         Command::RemoveAttachment(attachment_id) => remove_attachment(attachment_id),
@@ -158,7 +169,7 @@ fn run(command: Command, force: bool) -> Result<()> {
         Command::ResetStore => reset_unreadable_store(),
         Command::RotateKey => rotate_store_key(),
         Command::ExportAccount { account_id, path } => export_account(account_id, &path),
-        Command::DeadOps { account_id } => list_dead_ops(account_id),
+        Command::DeadOps { account_id } => list_dead_ops(account_id, format),
         Command::RetryOp(op_id) => retry_dead_op(op_id),
         Command::DiscardOp(op_id) => discard_dead_op(op_id),
         Command::EmptyTrash { account_id, yes } => empty_trash(account_id, yes, force),
@@ -434,31 +445,52 @@ fn fixture_bootstrap(
     Ok(bootstrap)
 }
 
-fn list_accounts() -> Result<()> {
+fn list_accounts(format: output::Format) -> Result<()> {
     let store = open_store().context("failed to open the local store")?;
+    list_accounts_in(&store, format, &mut io::stdout().lock())
+}
+
+fn list_accounts_in(store: &LocalStore, format: output::Format, out: &mut dyn Write) -> Result<()> {
     let accounts = store.list_accounts()?;
-    if accounts.is_empty() {
-        println!(
+    if format == output::Format::Json {
+        output::json::write_accounts(out, &accounts)?;
+    } else if accounts.is_empty() {
+        writeln!(
+            out,
             "No accounts yet. Add one with `zmail-app add-imap` or `zmail-app add-jmap`, in \
              `zmail-app tui` (Setup, then Accounts), or in the Zmail window."
-        );
-        return Ok(());
+        )?;
+    } else {
+        output::write_accounts(out, &accounts)?;
     }
-    output::write_accounts(&mut io::stdout().lock(), &accounts)?;
     Ok(())
 }
 
-fn list_mailboxes(account_id: i64) -> Result<()> {
+fn list_mailboxes(account_id: i64, format: output::Format) -> Result<()> {
     let store = open_store().context("failed to open the local store")?;
+    list_mailboxes_in(&store, account_id, format, &mut io::stdout().lock())
+}
+
+fn list_mailboxes_in(
+    store: &LocalStore,
+    account_id: i64,
+    format: output::Format,
+    out: &mut dyn Write,
+) -> Result<()> {
     store
         .sync_target(account_id)?
         .with_context(|| format!("account {account_id} does not exist"))?;
     let mailboxes = store.list_mailboxes(account_id)?;
-    if mailboxes.is_empty() {
-        println!("Account {account_id} has no mailboxes yet; it fills them when it syncs.");
-        return Ok(());
+    if format == output::Format::Json {
+        output::json::write_mailboxes(out, &mailboxes)?;
+    } else if mailboxes.is_empty() {
+        writeln!(
+            out,
+            "Account {account_id} has no mailboxes yet; it fills them when it syncs."
+        )?;
+    } else {
+        output::write_mailboxes(out, &mailboxes)?;
     }
-    output::write_mailboxes(&mut io::stdout().lock(), &mailboxes)?;
     Ok(())
 }
 
@@ -515,9 +547,14 @@ fn index_account(account_id: i64, force: bool) -> Result<()> {
     Ok(())
 }
 
-fn search_threads(account_id: i64, query: &str, server: bool) -> Result<()> {
+fn search_threads(
+    account_id: i64,
+    query: &str,
+    server: bool,
+    format: output::Format,
+) -> Result<()> {
     let store = Arc::new(open_store().context("failed to open the local store")?);
-    if server {
+    let report = if server {
         let runtime = BackgroundRuntime::start(2)?;
         let secrets = keychain_secrets(&store)?;
         // The server search only reads from the server, so it runs beside
@@ -525,47 +562,109 @@ fn search_threads(account_id: i64, query: &str, server: bool) -> Result<()> {
         // then left to that Zmail's sync.
         let sync_service =
             SyncService::for_command(runtime.handle().clone(), store.clone(), secrets)?;
-        let report = runtime
-            .handle()
-            .block_on(sync_service.search_server_and_wait(account_id, query))?;
-        if report.searched {
-            println!(
-                "Server search: {} hits, {} fetched by a sync, {} unresolved.",
-                report.hits, report.fetched_by_sync, report.unresolved
-            );
-        } else {
-            println!("The local index covers this query; the server was not asked.");
-        }
-    } else if store.search_needs_server(account_id, query)? {
-        println!("Some bodies are not indexed yet; add --server to also search the server.");
-    }
+        Some(
+            runtime
+                .handle()
+                .block_on(sync_service.search_server_and_wait(account_id, query))?,
+        )
+    } else {
+        None
+    };
+    search_threads_in(
+        &store,
+        account_id,
+        query,
+        report,
+        format,
+        &mut io::stdout().lock(),
+    )
+}
+
+/// `search` once the server, if asked (`report`), has answered.
+fn search_threads_in(
+    store: &LocalStore,
+    account_id: i64,
+    query: &str,
+    report: Option<zmail_sync::ServerSearchReport>,
+    format: output::Format,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let needs_server = match report {
+        Some(report) => report.searched,
+        None => store.search_needs_server(account_id, query)?,
+    };
     let hits = store.search_threads(account_id, query, 50)?;
-    if hits.is_empty() {
-        println!(
-            "No matches for \"{}\" on account {account_id}.",
-            line(query)
-        );
+    if format == output::Format::Json {
+        output::json::write_search(out, account_id, query, needs_server, report, &hits)?;
         return Ok(());
     }
-    output::write_search_hits(&mut io::stdout().lock(), &hits)?;
+    match report {
+        Some(report) if report.searched => writeln!(
+            out,
+            "Server search: {} hits, {} fetched by a sync, {} unresolved.",
+            report.hits, report.fetched_by_sync, report.unresolved
+        )?,
+        Some(_) => writeln!(
+            out,
+            "The local index covers this query; the server was not asked."
+        )?,
+        None if needs_server => writeln!(
+            out,
+            "Some bodies are not indexed yet; add --server to also search the server."
+        )?,
+        None => {}
+    }
+    if hits.is_empty() {
+        writeln!(
+            out,
+            "No matches for \"{}\" on account {account_id}.",
+            line(query)
+        )?;
+    } else {
+        output::write_search_hits(out, &hits)?;
+    }
     Ok(())
 }
 
-fn read_thread(thread_id: i64) -> Result<()> {
+fn read_thread(thread_id: i64, format: output::Format) -> Result<()> {
     let store = open_store().context("failed to open the local store")?;
+    read_thread_in(&store, thread_id, format, &mut io::stdout().lock())
+}
+
+fn read_thread_in(
+    store: &LocalStore,
+    thread_id: i64,
+    format: output::Format,
+    out: &mut dyn Write,
+) -> Result<()> {
     let thread = store
         .thread_view(thread_id)?
         .with_context(|| format!("thread {thread_id} does not exist"))?;
-    output::write_thread(&mut io::stdout().lock(), &thread)?;
+    match format {
+        output::Format::Json => output::json::write_thread(out, &thread)?,
+        output::Format::Text => output::write_thread(out, &thread)?,
+    }
     Ok(())
 }
 
-fn list_attachments(thread_id: i64) -> Result<()> {
+fn list_attachments(thread_id: i64, format: output::Format) -> Result<()> {
     let store = open_store().context("failed to open the local store")?;
+    list_attachments_in(&store, thread_id, format, &mut io::stdout().lock())
+}
+
+fn list_attachments_in(
+    store: &LocalStore,
+    thread_id: i64,
+    format: output::Format,
+    out: &mut dyn Write,
+) -> Result<()> {
     let thread = store
         .thread_view(thread_id)?
         .with_context(|| format!("thread {thread_id} does not exist"))?;
-    output::write_attachments(&mut io::stdout().lock(), &thread)?;
+    match format {
+        output::Format::Json => output::json::write_attachments(out, &thread)?,
+        output::Format::Text => output::write_attachments(out, &thread)?,
+    }
     Ok(())
 }
 
@@ -835,23 +934,46 @@ fn compose_draft(account_id: i64, identity_id: Option<i64>, force: bool) -> Resu
     Ok(())
 }
 
-fn list_drafts(account_id: Option<i64>) -> Result<()> {
+fn list_drafts(account_id: Option<i64>, format: output::Format) -> Result<()> {
     let store = open_store().context("failed to open the local store")?;
+    list_drafts_in(&store, account_id, format, &mut io::stdout().lock())
+}
+
+fn list_drafts_in(
+    store: &LocalStore,
+    account_id: Option<i64>,
+    format: output::Format,
+    out: &mut dyn Write,
+) -> Result<()> {
     let drafts = store.list_drafts(account_id)?;
-    if drafts.is_empty() {
-        println!("No drafts found.");
-        return Ok(());
+    if format == output::Format::Json {
+        output::json::write_drafts(out, &drafts)?;
+    } else if drafts.is_empty() {
+        writeln!(out, "No drafts found.")?;
+    } else {
+        output::write_drafts(out, &drafts)?;
     }
-    output::write_drafts(&mut io::stdout().lock(), &drafts)?;
     Ok(())
 }
 
-fn show_draft(draft_id: i64) -> Result<()> {
+fn show_draft(draft_id: i64, format: output::Format) -> Result<()> {
     let store = open_store().context("failed to open the local store")?;
+    show_draft_in(&store, draft_id, format, &mut io::stdout().lock())
+}
+
+fn show_draft_in(
+    store: &LocalStore,
+    draft_id: i64,
+    format: output::Format,
+    out: &mut dyn Write,
+) -> Result<()> {
     let draft = store
         .draft_detail(draft_id)?
         .with_context(|| format!("draft {draft_id} does not exist"))?;
-    output::write_draft(&mut io::stdout().lock(), &draft)?;
+    match format {
+        output::Format::Json => output::json::write_draft(out, &draft)?,
+        output::Format::Text => output::write_draft(out, &draft)?,
+    }
     Ok(())
 }
 
@@ -892,14 +1014,25 @@ fn send_draft_in(
     Ok(format!("Draft {draft_id} queued as outbox job {job_id}."))
 }
 
-fn list_outbox(account_id: Option<i64>) -> Result<()> {
+fn list_outbox(account_id: Option<i64>, format: output::Format) -> Result<()> {
     let store = open_store().context("failed to open the local store")?;
+    list_outbox_in(&store, account_id, format, &mut io::stdout().lock())
+}
+
+fn list_outbox_in(
+    store: &LocalStore,
+    account_id: Option<i64>,
+    format: output::Format,
+    out: &mut dyn Write,
+) -> Result<()> {
     let jobs = store.list_outbox_jobs(account_id)?;
-    if jobs.is_empty() {
-        println!("No outbox jobs found.");
-        return Ok(());
+    if format == output::Format::Json {
+        output::json::write_outbox(out, &jobs)?;
+    } else if jobs.is_empty() {
+        writeln!(out, "No outbox jobs found.")?;
+    } else {
+        output::write_outbox(out, &jobs)?;
     }
-    output::write_outbox(&mut io::stdout().lock(), &jobs)?;
     Ok(())
 }
 
@@ -974,8 +1107,17 @@ fn process_outbox_in(
         .process_outbox_and_wait(account_id)
 }
 
-fn list_dead_ops(account_id: Option<i64>) -> Result<()> {
+fn list_dead_ops(account_id: Option<i64>, format: output::Format) -> Result<()> {
     let store = open_store().context("failed to open the local store")?;
+    list_dead_ops_in(&store, account_id, format, &mut io::stdout().lock())
+}
+
+fn list_dead_ops_in(
+    store: &LocalStore,
+    account_id: Option<i64>,
+    format: output::Format,
+    out: &mut dyn Write,
+) -> Result<()> {
     let accounts = match account_id {
         Some(account_id) => vec![account_id],
         None => store
@@ -985,15 +1127,18 @@ fn list_dead_ops(account_id: Option<i64>) -> Result<()> {
             .collect(),
     };
 
-    let mut out = io::stdout().lock();
-    let mut printed = 0;
+    let mut ops = Vec::new();
     for account_id in accounts {
-        for op in store.list_dead_ops(account_id)? {
-            output::write_dead_op(&mut out, &op)?;
-            printed += 1;
-        }
+        ops.extend(store.list_dead_ops(account_id)?);
     }
-    writeln!(out, "{printed} dead-lettered operation(s).")?;
+    if format == output::Format::Json {
+        output::json::write_dead_ops(out, &ops)?;
+        return Ok(());
+    }
+    for op in &ops {
+        output::write_dead_op(out, op)?;
+    }
+    writeln!(out, "{} dead-lettered operation(s).", ops.len())?;
     Ok(())
 }
 
@@ -2200,6 +2345,468 @@ mod tests {
         ] {
             assert!(printed.contains(expected), "{expected} in {printed}");
         }
+    }
+
+    /// [`hostile_store`] with the rest of what the listing commands show,
+    /// hostile too: a draft, an outbox job that failed, and a change the
+    /// server kept refusing.
+    struct QueuedFixture {
+        store: LocalStore,
+        account_id: i64,
+        thread_id: i64,
+        draft_id: i64,
+        job_id: i64,
+        op_id: i64,
+    }
+
+    fn hostile_store_with_queues() -> QueuedFixture {
+        let (store, account_id, thread_id, _) = hostile_store();
+        let identity_id = store.list_identities(account_id).expect("identities")[0].id;
+        let draft_id = store
+            .create_draft(&NewDraft {
+                account_id,
+                identity_id,
+                to: vec![format!("Ada{HOSTILE} <ada@example.test>")],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: format!("Re: Invoice{HOSTILE}"),
+                body: format!("Paid{HOSTILE}\nSam"),
+                threading: Default::default(),
+            })
+            .expect("a draft");
+        let job_id = store.queue_draft(draft_id).expect("queued");
+        store
+            .record_outbox_failure(job_id, format!("550 refused{HOSTILE}"))
+            .expect("the failure records");
+        store.set_thread_read(thread_id, true).expect("marked read");
+        let op_id = store
+            .list_pending_ops(account_id)
+            .expect("the queue")
+            .pop()
+            .expect("the change is queued")
+            .id;
+        store
+            .mark_pending_op_dead(op_id, format!("NO refused{HOSTILE}"))
+            .expect("dead-lettered");
+        QueuedFixture {
+            store,
+            account_id,
+            thread_id,
+            draft_id,
+            job_id,
+            op_id,
+        }
+    }
+
+    /// What a command printed with `--json`, read as a script reads it:
+    /// one JSON document on one line, with nothing in it a terminal acts
+    /// on (every control character is a `\u` escape).
+    fn json_printed(printed: Vec<u8>) -> serde_json::Value {
+        let printed = String::from_utf8(printed).expect("UTF-8");
+        assert!(!has_terminal_controls(&printed), "{printed:?}");
+        assert!(
+            printed.ends_with('\n') && printed.matches('\n').count() == 1,
+            "one line: {printed:?}"
+        );
+        serde_json::from_str(&printed).expect("one JSON document")
+    }
+
+    /// The field names of a JSON object, sorted.
+    fn fields(value: &serde_json::Value) -> Vec<&str> {
+        let mut fields: Vec<&str> = value
+            .as_object()
+            .unwrap_or_else(|| panic!("an object: {value}"))
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort_unstable();
+        fields
+    }
+
+    /// Runs a listing command into a buffer.
+    fn printed(run: impl FnOnce(&mut dyn Write) -> Result<()>) -> Vec<u8> {
+        let mut out = Vec::new();
+        run(&mut out).expect("the command runs");
+        out
+    }
+
+    #[test]
+    fn every_listing_command_prints_json() {
+        let QueuedFixture {
+            store,
+            account_id,
+            thread_id,
+            draft_id,
+            job_id,
+            op_id,
+        } = hostile_store_with_queues();
+        let json = output::Format::Json;
+
+        let accounts = json_printed(printed(|out| list_accounts_in(&store, json, out)));
+        let account = &accounts.as_array().expect("a list")[0];
+        assert_eq!(
+            fields(account),
+            [
+                "display_name",
+                "endpoint",
+                "id",
+                "identity_count",
+                "protocol",
+                "sync",
+                "username"
+            ]
+        );
+        assert_eq!(account["id"], account_id);
+        assert_eq!(account["display_name"], format!("Work{HOSTILE}"));
+        assert_eq!(account["protocol"], "imap");
+        assert_eq!(account["endpoint"], "imaps://mail.example.test:993");
+        assert_eq!(account["username"], format!("user{HOSTILE}@example.test"));
+        assert_eq!(account["identity_count"], 1);
+        assert_eq!(
+            fields(&account["sync"]),
+            [
+                "detail",
+                "failure_count",
+                "last_attempt_at",
+                "last_error_at",
+                "last_error_message",
+                "last_success_at",
+                "phase"
+            ]
+        );
+        assert_eq!(account["sync"]["phase"], "idle");
+        assert_eq!(account["sync"]["detail"], "IMAP account created locally");
+
+        let mailboxes = json_printed(printed(|out| {
+            list_mailboxes_in(&store, account_id, json, out)
+        }));
+        let mailboxes = mailboxes.as_array().expect("a list");
+        assert_eq!(mailboxes.len(), 2);
+        let inbox = mailboxes
+            .iter()
+            .find(|mailbox| mailbox["role"] == "inbox")
+            .expect("the Inbox");
+        assert_eq!(
+            fields(inbox),
+            [
+                "account_id",
+                "id",
+                "name",
+                "role",
+                "total_threads",
+                "unread_threads"
+            ]
+        );
+        assert!(inbox["id"].is_i64());
+        assert_eq!(inbox["account_id"], account_id);
+        assert_eq!(inbox["name"], format!("Inbox{HOSTILE}"));
+        assert_eq!(inbox["total_threads"], 1);
+
+        let search = json_printed(printed(|out| {
+            search_threads_in(&store, account_id, "Invoice", None, json, out)
+        }));
+        assert_eq!(
+            fields(&search),
+            [
+                "account_id",
+                "hits",
+                "needs_server",
+                "query",
+                "server_search"
+            ]
+        );
+        assert_eq!(search["account_id"], account_id);
+        assert_eq!(search["query"], "Invoice");
+        assert!(search["needs_server"].is_boolean());
+        assert!(search["server_search"].is_null());
+        let hit = search["hits"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .find(|hit| hit["thread_id"] == thread_id)
+            .expect("the Inbox conversation");
+        assert_eq!(
+            fields(hit),
+            [
+                "account_id",
+                "from_server",
+                "has_attachments",
+                "is_flagged",
+                "latest_message_at",
+                "latest_sender",
+                "mailbox_id",
+                "mailbox_name",
+                "participants",
+                "preview",
+                "subject",
+                "thread_id",
+                "unread_count"
+            ]
+        );
+        assert_eq!(hit["subject"], format!("Invoice{HOSTILE}"));
+        assert_eq!(hit["mailbox_name"], format!("Inbox{HOSTILE}"));
+        assert_eq!(hit["has_attachments"], true);
+        assert_eq!(hit["from_server"], false);
+        assert_eq!(hit["latest_message_at"], "2026-11-01T09:00:00Z");
+        // Read since the fixture marked it so.
+        assert_eq!(hit["unread_count"], 0);
+        // A server search that ran is reported.
+        let report = zmail_sync::ServerSearchReport {
+            searched: true,
+            hits: 3,
+            fetched_by_sync: 2,
+            unresolved: 1,
+        };
+        let search = json_printed(printed(|out| {
+            search_threads_in(&store, account_id, "Invoice", Some(report), json, out)
+        }));
+        assert_eq!(search["needs_server"], true);
+        assert_eq!(
+            search["server_search"],
+            serde_json::json!({"hits": 3, "fetched_by_sync": 2, "unresolved": 1})
+        );
+
+        let thread = json_printed(printed(|out| read_thread_in(&store, thread_id, json, out)));
+        assert_eq!(
+            fields(&thread),
+            [
+                "has_attachments",
+                "has_remote_content",
+                "id",
+                "is_flagged",
+                "mailbox_id",
+                "mailbox_name",
+                "message_count",
+                "messages",
+                "participants",
+                "subject",
+                "unread_count"
+            ]
+        );
+        assert_eq!(thread["id"], thread_id);
+        assert_eq!(thread["subject"], format!("Invoice{HOSTILE}"));
+        assert_eq!(thread["participants"], format!("Mallory{HOSTILE}"));
+        assert_eq!(thread["message_count"], 1);
+        let message = &thread["messages"][0];
+        assert_eq!(
+            fields(message),
+            [
+                "attachments",
+                "body",
+                "has_remote_content",
+                "id",
+                "is_flagged",
+                "is_read",
+                "received_at",
+                "recipients",
+                "render_mode",
+                "reply_to",
+                "sender",
+                "subject"
+            ]
+        );
+        assert_eq!(
+            message["sender"],
+            format!("Mallory{HOSTILE} <mallory@example.test>")
+        );
+        assert!(message["reply_to"].is_null());
+        assert_eq!(message["render_mode"], "plain_text");
+        assert_eq!(message["is_read"], true);
+        // The body as stored: escapes kept (as JSON escapes), lines too.
+        assert_eq!(
+            message["body"],
+            format!("Pay now{HOSTILE}\nSecond line\u{1b}[1A")
+        );
+        let attachment = &message["attachments"][0];
+        assert_eq!(
+            fields(attachment),
+            ["content_type", "filename", "id", "size_bytes"]
+        );
+        assert_eq!(attachment["filename"], format!("report{HOSTILE}.pdf"));
+        assert_eq!(attachment["size_bytes"], 16);
+        let attachment_id = attachment["id"].as_i64().expect("an id");
+
+        let attachments = json_printed(printed(|out| {
+            list_attachments_in(&store, thread_id, json, out)
+        }));
+        assert_eq!(
+            attachments,
+            serde_json::json!([{
+                "id": attachment_id,
+                "message_id": message["id"],
+                "filename": format!("report{HOSTILE}.pdf"),
+                "content_type": format!("application/pdf{HOSTILE}"),
+                "size_bytes": 16,
+            }])
+        );
+
+        let drafts = json_printed(printed(|out| list_drafts_in(&store, None, json, out)));
+        let draft = &drafts.as_array().expect("a list")[0];
+        assert_eq!(
+            fields(draft),
+            [
+                "account_id",
+                "attachment_count",
+                "id",
+                "identity_id",
+                "identity_name",
+                "recipient_summary",
+                "state",
+                "subject",
+                "updated_at"
+            ]
+        );
+        assert_eq!(draft["id"], draft_id);
+        assert_eq!(draft["account_id"], account_id);
+        assert_eq!(draft["identity_name"], "Sam");
+        assert_eq!(draft["state"], "failed");
+        assert_eq!(draft["subject"], format!("Re: Invoice{HOSTILE}"));
+        assert_eq!(draft["attachment_count"], 0);
+
+        let draft = json_printed(printed(|out| show_draft_in(&store, draft_id, json, out)));
+        assert_eq!(
+            fields(&draft),
+            [
+                "account_id",
+                "attachments",
+                "bcc",
+                "body",
+                "cc",
+                "id",
+                "identity_email",
+                "identity_id",
+                "identity_name",
+                "last_error_message",
+                "queued_at",
+                "sent_at",
+                "state",
+                "subject",
+                "to",
+                "updated_at"
+            ]
+        );
+        assert_eq!(draft["id"], draft_id);
+        assert_eq!(draft["identity_email"], "sam@example.test");
+        assert_eq!(
+            draft["to"],
+            serde_json::json!([format!("Ada{HOSTILE} <ada@example.test>")])
+        );
+        assert_eq!(draft["cc"], serde_json::json!([]));
+        assert_eq!(draft["body"], format!("Paid{HOSTILE}\nSam"));
+        assert_eq!(draft["attachments"], serde_json::json!([]));
+        assert!(draft["sent_at"].is_null());
+
+        let jobs = json_printed(printed(|out| list_outbox_in(&store, None, json, out)));
+        assert_eq!(
+            jobs,
+            serde_json::json!([{
+                "id": job_id,
+                "draft_id": draft_id,
+                "account_id": account_id,
+                "state": "failed",
+                "attempt_count": jobs[0]["attempt_count"],
+                "next_attempt_at": null,
+                "last_error_message": format!("550 refused{HOSTILE}"),
+            }])
+        );
+        assert!(jobs[0]["attempt_count"].is_u64());
+
+        let ops = json_printed(printed(|out| {
+            list_dead_ops_in(&store, Some(account_id), json, out)
+        }));
+        let op = &ops.as_array().expect("a list")[0];
+        assert_eq!(
+            fields(op),
+            [
+                "account_id",
+                "attempts",
+                "id",
+                "kind",
+                "last_error",
+                "remote_id",
+                "source_mailbox",
+                "target_mailbox"
+            ]
+        );
+        assert_eq!(op["id"], op_id);
+        assert_eq!(op["kind"], "mark_read");
+        assert_eq!(op["source_mailbox"], format!("Inbox{HOSTILE}"));
+        assert!(op["target_mailbox"].is_null());
+        assert_eq!(op["last_error"], format!("NO refused{HOSTILE}"));
+        // Every account's, with no ACCOUNT.
+        let all = json_printed(printed(|out| list_dead_ops_in(&store, None, json, out)));
+        assert_eq!(&all, &ops);
+    }
+
+    #[test]
+    fn json_escapes_what_a_terminal_would_act_on() {
+        let QueuedFixture {
+            store, thread_id, ..
+        } = hostile_store_with_queues();
+        let mut raw = printed(|out| read_thread_in(&store, thread_id, output::Format::Json, out));
+        raw.extend(printed(|out| {
+            list_accounts_in(&store, output::Format::Json, out)
+        }));
+        let raw = String::from_utf8(raw).expect("UTF-8");
+        assert!(!has_terminal_controls(&raw), "{raw:?}");
+        // ESC, BEL, the 8-bit CSI and the right-to-left override, each as
+        // a `\u` escape.
+        for escape in ["\\u001b]52;c;", "\\u0007", "\\u009b31m", "\\u202e"] {
+            assert!(raw.contains(escape), "{escape} in {raw}");
+        }
+    }
+
+    #[test]
+    fn json_on_an_empty_store_is_empty_lists() {
+        let store = LocalStore::open_ephemeral().expect("the store opens");
+        let json = output::Format::Json;
+        let empty = serde_json::json!([]);
+        assert_eq!(
+            json_printed(printed(|out| list_accounts_in(&store, json, out))),
+            empty
+        );
+        assert_eq!(
+            json_printed(printed(|out| list_drafts_in(&store, None, json, out))),
+            empty
+        );
+        assert_eq!(
+            json_printed(printed(|out| list_outbox_in(&store, None, json, out))),
+            empty
+        );
+        assert_eq!(
+            json_printed(printed(|out| list_dead_ops_in(&store, None, json, out))),
+            empty
+        );
+        // The text says so in words instead.
+        let text = printed(|out| list_accounts_in(&store, output::Format::Text, out));
+        assert!(
+            String::from_utf8(text)
+                .expect("UTF-8")
+                .starts_with("No accounts yet")
+        );
+    }
+
+    #[test]
+    fn a_failed_command_with_json_says_why_in_json() {
+        let (store, ..) = hostile_store();
+        let mut out = Vec::new();
+        let error = read_thread_in(&store, 99_999, output::Format::Json, &mut out)
+            .expect_err("no such thread");
+        assert!(out.is_empty(), "nothing on standard output");
+        let mut stderr = Vec::new();
+        output::json::write_error(&mut stderr, &error).expect("it prints");
+        assert_eq!(
+            json_printed(stderr),
+            serde_json::json!({"error": "thread 99999 does not exist"})
+        );
+        // The chain on one line, its hostile text escaped like the rest.
+        let error = anyhow::anyhow!("NO [ALERT] {HOSTILE}").context("the server refused");
+        let mut stderr = Vec::new();
+        output::json::write_error(&mut stderr, &error).expect("it prints");
+        assert_eq!(
+            json_printed(stderr),
+            serde_json::json!({"error": format!("the server refused: NO [ALERT] {HOSTILE}")})
+        );
     }
 
     #[test]

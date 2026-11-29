@@ -40,6 +40,14 @@ const BEL: char = '\u{07}';
 /// String Terminator, the 8-bit form of `ESC \`.
 const ST: char = '\u{9C}';
 
+/// Whether a terminal could act on `ch`, or it hides text: every control
+/// character but newline (C0, DEL and C1) and the invisible format
+/// characters listed above. [`sanitize`] never passes one through as it
+/// is; a writer that keeps text as it is (the CLI's JSON) escapes them.
+pub fn is_unsafe(ch: char) -> bool {
+    (ch.is_control() && ch != '\n') || is_invisible_format_char(ch)
+}
+
 /// Returns `text` with every control character and escape sequence
 /// removed, safe to write to a terminal. Newlines are kept; see the
 /// module documentation for everything else.
@@ -234,7 +242,28 @@ impl Filter {
 
 #[cfg(test)]
 mod tests {
-    use super::{sanitize, sanitize_line};
+    use super::{is_unsafe, sanitize, sanitize_line};
+
+    #[test]
+    fn is_unsafe_names_what_sanitize_never_passes_through() {
+        for ch in ('\0'..='\u{3400}').chain(['\u{FEFF}', '\u{FFA0}', '\u{FFFD}', '📬']) {
+            let alone = ch.to_string();
+            assert_eq!(
+                is_unsafe(ch),
+                sanitize(&alone) != alone,
+                "U+{:04X}",
+                u32::from(ch)
+            );
+        }
+        for ch in [
+            '\u{1b}', '\u{7}', '\t', '\r', '\u{7f}', '\u{9b}', '\u{202e}', '\u{2066}',
+        ] {
+            assert!(is_unsafe(ch), "U+{:04X}", u32::from(ch));
+        }
+        for ch in ['\n', ' ', 'a', 'é', '日'] {
+            assert!(!is_unsafe(ch), "U+{:04X}", u32::from(ch));
+        }
+    }
 
     #[test]
     fn plain_text_is_kept() {
