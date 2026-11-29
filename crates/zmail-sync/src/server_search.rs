@@ -19,9 +19,13 @@
 //! full-account syncs.
 //!
 //! A search scoped to a folder ([`SyncService::search_server_in_and_wait`])
-//! asks IMAP about that folder's mailboxes only; an `in:` clause in the
-//! query names the mailboxes instead. JMAP's `Email/query` covers the
-//! account and the store keeps the folder's hits. A search across every
+//! asks the server about that folder's mailboxes only, so the newest hits
+//! elsewhere in the account cannot use up the folder's (#187): IMAP
+//! searches each of them, and JMAP sends an `Email/query` for each
+//! (`inMailbox`) when the query fits one filter condition
+//! ([`zmail_jmap::search_emails`]); a query that does not searches the
+//! account, and the store keeps the folder's hits. An `in:` clause in the
+//! query names the mailboxes instead. A search across every
 //! account runs this once per account; each account's failure is its own.
 //! Should a sync window or partial folder sync ever be added, unknown hits
 //! would need a targeted header fetch (`UID FETCH` / `Email/get` on the
@@ -41,8 +45,8 @@ use zmail_core::{
 
 use crate::SyncService;
 
-/// Most hits taken from the server: per mailbox for IMAP, per account for
-/// JMAP. The newest are kept.
+/// Most hits taken from the server: per mailbox for IMAP and a JMAP
+/// folder search, otherwise per account for JMAP. The newest are kept.
 pub const SERVER_SEARCH_MAX_HITS: usize = 200;
 
 /// Shortest interval between two syncs started by server searches for the
@@ -152,10 +156,12 @@ impl SyncService {
                 .await?
             }
             ProtocolKind::Jmap => {
+                let folder = jmap_folder(folder, &store.list_mailboxes(account_id)?);
                 zmail_jmap::search_emails(
                     &target,
                     &secret,
                     &parsed,
+                    folder.as_deref(),
                     &zmail_core::time::now(),
                     SERVER_SEARCH_MAX_HITS,
                 )
@@ -231,6 +237,26 @@ fn mailbox_in_folder(folder: Option<&MailboxSelection>, mailbox: &MailboxSummary
     }
 }
 
+/// The mailboxes a JMAP search scoped to `folder` asks for, by the names
+/// the mirror stores them under, or `None` for the whole account: with no
+/// folder, and for Flagged, which spans every mailbox (the store keeps
+/// the flagged hits), as IMAP searches every mailbox for it.
+fn jmap_folder(
+    folder: Option<&MailboxSelection>,
+    mailboxes: &[MailboxSummary],
+) -> Option<Vec<String>> {
+    match folder {
+        None | Some(MailboxSelection::Virtual(VirtualMailbox::Flagged)) => None,
+        Some(_) => Some(
+            mailboxes
+                .iter()
+                .filter(|mailbox| mailbox_in_folder(folder, mailbox))
+                .map(|mailbox| mailbox.name.clone())
+                .collect(),
+        ),
+    }
+}
+
 /// Whether a mailbox is covered by the query's `in:` clauses: it must match
 /// every positive one and no negated one ([`mailbox_matches`]: by full
 /// name, last path segment or role).
@@ -295,6 +321,59 @@ mod tests {
         assert!(mailbox_in_folder(Some(&unified), &inbox));
         assert!(!mailbox_in_folder(Some(&unified), &archive));
         assert!(mailbox_in_folder(Some(&flagged), &archive));
+    }
+
+    #[test]
+    fn jmap_folder_searches_name_the_folders_mailboxes() {
+        use zmail_core::MailboxRole;
+
+        let mailbox = |id: i64, name: &str, role: Option<MailboxRole>| MailboxSummary {
+            id,
+            account_id: 1,
+            name: name.to_owned(),
+            role,
+            delimiter: Some("/".to_owned()),
+            parent: None,
+            total_threads: 0,
+            unread_threads: 0,
+        };
+        let mailboxes = [
+            mailbox(1, "Inbox", Some(MailboxRole::Inbox)),
+            mailbox(2, "Archive", Some(MailboxRole::Archive)),
+            mailbox(3, "Clients/Invoices", None),
+        ];
+        let folder =
+            |selection: Option<MailboxSelection>| jmap_folder(selection.as_ref(), &mailboxes);
+        let names = |names: &[&str]| Some(names.iter().map(|name| (*name).to_owned()).collect());
+
+        // The whole account: no mailbox filter.
+        assert_eq!(folder(None), None);
+        assert_eq!(
+            folder(Some(MailboxSelection::Virtual(VirtualMailbox::Flagged))),
+            None
+        );
+        // One mailbox, by the name the mirror stores it under.
+        assert_eq!(
+            folder(Some(MailboxSelection::Mailbox {
+                account_id: 1,
+                mailbox_id: 3,
+            })),
+            names(&["Clients/Invoices"])
+        );
+        // A virtual folder: the account's mailbox with its role.
+        assert_eq!(
+            folder(Some(MailboxSelection::Virtual(VirtualMailbox::Unified(
+                MailboxRole::Inbox
+            )))),
+            names(&["Inbox"])
+        );
+        // A folder the account has none of: nothing to ask for.
+        assert_eq!(
+            folder(Some(MailboxSelection::Virtual(VirtualMailbox::Unified(
+                MailboxRole::Sent
+            )))),
+            names(&[])
+        );
     }
 
     #[test]

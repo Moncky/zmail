@@ -181,6 +181,58 @@ fn every_request_is_the_json_it_was() {
         crate::search_filter(&nowhere, &mailboxes, &now).is_none(),
         "a search in a mailbox the server does not have is not sent"
     );
+    // A search scoped to a folder asks about each of its mailboxes with
+    // one condition (#187).
+    let folder = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>()
+    };
+    for (search, names) in [
+        ("budget", folder(&["Inbox"])),
+        (
+            "from:alice is:read has:attachment after:2026-06-01",
+            folder(&["Inbox"]),
+        ),
+        ("budget is:unread", folder(&["Inbox", "Bulk"])),
+    ] {
+        let query = zmail_core::search::SearchQuery::parse(search);
+        let crate::FolderSearch::PerMailbox(filters) =
+            crate::folder_search(&query, &mailboxes, &names, &now)
+        else {
+            panic!("{search:?} in {names:?} is asked about per mailbox");
+        };
+        for (index, filter) in filters.into_iter().enumerate() {
+            pin(
+                &format!(
+                    "Email/query, the search {search:?} in the folder {names:?}, mailbox {index}"
+                ),
+                &wire(crate::search_query(ACCOUNT, filter, 40)),
+            );
+        }
+    }
+    // A query one condition cannot hold searches the account instead,
+    // and a folder the server does not have is not asked about.
+    let inbox = folder(&["Inbox"]);
+    for search in [
+        "budget report",
+        "budget -is:read",
+        "is:read is:flagged",
+        "budget in:spam",
+    ] {
+        let query = zmail_core::search::SearchQuery::parse(search);
+        assert_eq!(
+            crate::folder_search(&query, &mailboxes, &inbox, &now),
+            crate::FolderSearch::Account,
+            "{search:?}"
+        );
+    }
+    let query = zmail_core::search::SearchQuery::parse("budget");
+    assert_eq!(
+        crate::folder_search(&query, &mailboxes, &folder(&["Gone"]), &now),
+        crate::FolderSearch::Nothing
+    );
 
     // The write-back queue.
     for keyword in ["$seen", "$flagged"] {
