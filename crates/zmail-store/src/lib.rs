@@ -266,6 +266,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0038_message_authentication_results",
         MESSAGE_AUTHENTICATION_RESULTS_SCHEMA,
     ),
+    (
+        "0039_message_list_unsubscribe",
+        MESSAGE_LIST_UNSUBSCRIBE_SCHEMA,
+    ),
 ];
 
 /// Failed background body fetches after which a message is skipped by the
@@ -601,6 +605,16 @@ ALTER TABLE drafts ADD COLUMN message_id_header TEXT;
 /// sender"; it is not fetched again.
 const MESSAGE_AUTHENTICATION_RESULTS_SCHEMA: &str = r#"
 ALTER TABLE messages ADD COLUMN authentication_results TEXT;
+"#;
+
+/// The values of a message's `List-Unsubscribe` and
+/// `List-Unsubscribe-Post` fields (#138,
+/// `MessageHeaders::list_unsubscribe`), stored with the other headers.
+/// Mail stored before them has none, so it offers no unsubscribe until
+/// its headers are read again; they are not fetched again for it.
+const MESSAGE_LIST_UNSUBSCRIBE_SCHEMA: &str = r#"
+ALTER TABLE messages ADD COLUMN list_unsubscribe TEXT;
+ALTER TABLE messages ADD COLUMN list_unsubscribe_post TEXT;
 "#;
 
 const MESSAGE_REPLY_TO_SCHEMA: &str = r#"
@@ -5637,7 +5651,7 @@ fn threading_from_row(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result
 /// The `messages` columns [`MessageHeaders`] are stored in, in the order
 /// [`HeaderColumns::params`] binds and [`headers_from_row`] reads them.
 const HEADER_COLUMNS: &str = "message_id_header, in_reply_to, references_header, cc, delivered_to, \
-     headers_captured, authentication_results";
+     headers_captured, authentication_results, list_unsubscribe, list_unsubscribe_post";
 
 /// [`MessageHeaders`] as the values of [`HEADER_COLUMNS`].
 #[derive(PartialEq, Eq)]
@@ -5649,6 +5663,8 @@ struct HeaderColumns {
     delivered_to: Option<String>,
     captured: bool,
     authentication_results: Option<String>,
+    list_unsubscribe: Option<String>,
+    list_unsubscribe_post: Option<String>,
 }
 
 impl HeaderColumns {
@@ -5664,6 +5680,8 @@ impl HeaderColumns {
             delivered_to: joined(&headers.delivered_to, ", "),
             captured: headers.captured,
             authentication_results: headers.authentication_results.clone(),
+            list_unsubscribe: headers.list_unsubscribe.clone(),
+            list_unsubscribe_post: headers.list_unsubscribe_post.clone(),
         }
     }
 }
@@ -5720,7 +5738,9 @@ fn write_message_headers(
             cc = ?5,
             delivered_to = COALESCE(?6, delivered_to),
             headers_captured = ?7,
-            authentication_results = ?8
+            authentication_results = ?8,
+            list_unsubscribe = ?9,
+            list_unsubscribe_post = ?10
         WHERE id = ?1
         "#,
         params![
@@ -5732,6 +5752,8 @@ fn write_message_headers(
             columns.delivered_to,
             columns.captured,
             columns.authentication_results,
+            columns.list_unsubscribe,
+            columns.list_unsubscribe_post,
         ],
     )
     .with_context(|| format!("failed to store the headers of message {message_id}"))?;
@@ -5764,6 +5786,8 @@ fn headers_from_row(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<M
             .unwrap_or_default(),
         captured: row.get(first + 5)?,
         authentication_results: row.get(first + 6)?,
+        list_unsubscribe: row.get(first + 7)?,
+        list_unsubscribe_post: row.get(first + 8)?,
     })
 }
 
@@ -6548,7 +6572,9 @@ fn thread_message_snapshots(conn: &Connection, thread_id: i64) -> Result<Vec<Mes
             messages.cc,
             messages.delivered_to,
             messages.headers_captured,
-            messages.authentication_results
+            messages.authentication_results,
+            messages.list_unsubscribe,
+            messages.list_unsubscribe_post
         FROM messages
         JOIN identities ON identities.id = messages.identity_id
         WHERE messages.thread_id = ?1
@@ -6905,10 +6931,12 @@ fn merge_mailbox_threads(
                     cc,
                     delivered_to,
                     headers_captured,
-                    authentication_results
+                    authentication_results,
+                    list_unsubscribe,
+                    list_unsubscribe_post
                 )
                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                        ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+                        ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
                 "#,
                     params![
                         thread_row_id,
@@ -6935,6 +6963,8 @@ fn merge_mailbox_threads(
                         headers.delivered_to,
                         headers.captured,
                         headers.authentication_results,
+                        headers.list_unsubscribe,
+                        headers.list_unsubscribe_post,
                     ],
                 )
                 .context("failed to insert the message during the snapshot merge")?;
@@ -12882,6 +12912,8 @@ mod tests {
             authentication_results: Some(
                 "mx.work.example;\r\n dmarc=pass header.from=example.com".to_owned(),
             ),
+            list_unsubscribe: Some("<https://lists.example.com/u/1>".to_owned()),
+            list_unsubscribe_post: Some("List-Unsubscribe=One-Click".to_owned()),
         }
     }
 
@@ -12928,6 +12960,66 @@ mod tests {
             .set_message_headers(message.id, &headers)
             .expect("the headers store");
         assert_eq!(stored(&store).headers.authentication_results, None);
+    }
+
+    #[test]
+    fn list_unsubscribe_fields_are_stored_and_replaced_with_the_headers() {
+        let store = LocalStore::open_ephemeral().expect("store should open");
+        let account_id = store
+            .create_demo_account(ProtocolKind::Imap)
+            .expect("account should be created");
+        let mut snapshot = merge_test_snapshot("List", "Body", "thread-list", "message-list", None);
+        // Through the snapshot merge (a new message).
+        snapshot.mailboxes[0].threads[0].messages[0]
+            .headers
+            .list_unsubscribe = Some("<https://lists.example/u/1>".to_owned());
+        snapshot.mailboxes[0].threads[0].messages[0]
+            .headers
+            .list_unsubscribe_post = Some("List-Unsubscribe=One-Click".to_owned());
+        store
+            .replace_account_snapshot(account_id, &snapshot)
+            .expect("snapshot should apply");
+        let thread_id = store
+            .list_threads(mailbox_id_by_name(&store, account_id, "Inbox"), 0..10)
+            .expect("threads should load")[0]
+            .id;
+        let stored = |store: &LocalStore| {
+            store
+                .thread_view(thread_id)
+                .expect("the thread view should load")
+                .expect("the thread view should exist")
+                .messages[0]
+                .clone()
+        };
+        let message = stored(&store);
+        assert_eq!(
+            message.headers.list_unsubscribe.as_deref(),
+            Some("<https://lists.example/u/1>")
+        );
+        assert_eq!(
+            message.headers.list_unsubscribe_post.as_deref(),
+            Some("List-Unsubscribe=One-Click")
+        );
+
+        // Through the headers a later fetch read.
+        let mut headers = message.headers.clone();
+        headers.captured = true;
+        headers.list_unsubscribe = Some("<mailto:leave@lists.example>".to_owned());
+        headers.list_unsubscribe_post = None;
+        store
+            .set_message_headers(message.id, &headers)
+            .expect("the headers store");
+        let message = stored(&store);
+        assert_eq!(
+            message.headers.list_unsubscribe.as_deref(),
+            Some("<mailto:leave@lists.example>")
+        );
+        assert_eq!(message.headers.list_unsubscribe_post, None);
+        headers.list_unsubscribe = None;
+        store
+            .set_message_headers(message.id, &headers)
+            .expect("the headers store");
+        assert_eq!(stored(&store).headers.list_unsubscribe, None);
     }
 
     #[test]
