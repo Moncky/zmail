@@ -101,7 +101,7 @@ pub enum SenderWarnings {
     Fewer,
 }
 
-/// User-chosen pane widths in logical pixels. `None` means "use the layout
+/// User-chosen pane sizes in logical pixels. `None` means "use the layout
 /// default", so changing a default later still reaches users who never
 /// dragged that pane.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -113,6 +113,10 @@ pub struct PaneWidths {
     /// Width of the message list.
     #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub message_list: Option<f32>,
+    /// Height of the message list when the reading pane is below it
+    /// ([`ReadingPanePosition::Bottom`]).
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub message_list_height: Option<f32>,
 }
 
 /// What the sidebar's account trees have collapsed. Everything starts
@@ -306,7 +310,8 @@ pub struct UiPreferences {
     /// Reading-pane position.
     #[serde(deserialize_with = "lenient")]
     pub reading_pane: ReadingPanePosition,
-    /// User-resized pane widths.
+    /// User-resized pane widths, and the list's height with the reader
+    /// below it.
     #[serde(deserialize_with = "lenient")]
     pub pane_widths: PaneWidths,
     /// Whether the sidebar is collapsed.
@@ -475,6 +480,7 @@ mod tests {
             pane_widths: PaneWidths {
                 sidebar: Some(240.0),
                 message_list: Some(420.5),
+                message_list_height: Some(310.0),
             },
             sidebar_collapsed: true,
             sidebar_tree: SidebarTree {
@@ -675,6 +681,41 @@ mod tests {
         let partial_widths = UiPreferences::from_json(r#"{"pane_widths":{"sidebar":250}}"#);
         assert_eq!(partial_widths.pane_widths.sidebar, Some(250.0));
         assert_eq!(partial_widths.pane_widths.message_list, None);
+    }
+
+    #[test]
+    fn the_list_height_loads_from_older_and_damaged_records() {
+        // Written before the reading pane could sit below the list: the
+        // widths load and the height is left to the layout's default.
+        let old = UiPreferences::from_json(
+            r#"{"reading_pane":"bottom","pane_widths":{"sidebar":250,"message_list":400}}"#,
+        );
+        assert_eq!(old.reading_pane, ReadingPanePosition::Bottom);
+        assert_eq!(
+            old.pane_widths,
+            PaneWidths {
+                sidebar: Some(250.0),
+                message_list: Some(400.0),
+                message_list_height: None,
+            }
+        );
+
+        // A height that no longer parses falls back alone.
+        let damaged = UiPreferences::from_json(
+            r#"{"pane_widths":{"sidebar":250,"message_list_height":"tall"}}"#,
+        );
+        assert_eq!(damaged.pane_widths.sidebar, Some(250.0));
+        assert_eq!(damaged.pane_widths.message_list_height, None);
+
+        // A saved height round-trips; an unset one is not written.
+        let saved = UiPreferences::from_json(r#"{"pane_widths":{"message_list_height":300}}"#);
+        assert_eq!(saved.pane_widths.message_list_height, Some(300.0));
+        assert_eq!(UiPreferences::from_json(&saved.to_json()), saved);
+        assert!(
+            !UiPreferences::default()
+                .to_json()
+                .contains("message_list_height")
+        );
     }
 
     #[test]

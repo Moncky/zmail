@@ -10,17 +10,21 @@
 //! With the reading pane turned off (Settings → Appearance), the list and
 //! the detail pane take turns in the space beside the sidebar at every
 //! width, as they do in the single-pane layout
-//! ([`PaneLayout::without_reading_pane`]).
+//! ([`PaneLayout::without_reading_pane`]). With the reading pane below the
+//! list, the list sits above the detail pane in that space, split by a
+//! draggable divider ([`PaneLayout::below_the_list`]); below 760px it is
+//! the single-pane layout, as with the reader beside the list.
 //!
 //! The user's sidebar and list widths (dragged with the split handles and
 //! saved in the UI preferences) are clamped to what the window can fit
-//! while the detail pane keeps [`DETAIL_MIN_WIDTH`]. The saved widths
-//! themselves are kept, so a pane gets its width back when the window
-//! grows again.
+//! while the detail pane keeps [`DETAIL_MIN_WIDTH`], and the list's height
+//! above the reader to what leaves the reader [`DETAIL_MIN_HEIGHT`]. The
+//! saved sizes themselves are kept, so a pane gets its size back when the
+//! window grows again.
 
 use crate::styles::{
-    DETAIL_MIN_WIDTH, MESSAGE_LIST_MAX_WIDTH, MESSAGE_LIST_MIN_WIDTH, SIDEBAR_MAX_WIDTH,
-    SIDEBAR_MIN_WIDTH,
+    DETAIL_MIN_HEIGHT, DETAIL_MIN_WIDTH, MESSAGE_LIST_MAX_WIDTH, MESSAGE_LIST_MIN_HEIGHT,
+    MESSAGE_LIST_MIN_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH,
 };
 
 /// Below this window width the sidebar stops being a pane and opens as an
@@ -66,6 +70,15 @@ pub(crate) enum SinglePane {
     Detail,
 }
 
+/// The message list's height when the reader is below it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ListHeight {
+    /// The list's height; the reader takes the rest.
+    pub(crate) height: f32,
+    /// The tallest the list may be dragged.
+    pub(crate) max: f32,
+}
+
 /// The pane widths for one window width.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct PaneLayout {
@@ -86,6 +99,9 @@ pub(crate) struct PaneLayout {
     /// The list and the detail pane share one space and take turns: the
     /// single-pane layout, or any layout without a reading pane.
     pub(crate) stacked: bool,
+    /// The list's height when the reader is below it, `None` when the
+    /// reader is beside the list or the panes are stacked.
+    pub(crate) reader_below: Option<ListHeight>,
 }
 
 impl PaneLayout {
@@ -107,6 +123,7 @@ impl PaneLayout {
                 list_max: MESSAGE_LIST_MAX_WIDTH,
                 detail: viewport,
                 stacked: true,
+                reader_below: None,
             };
         }
 
@@ -133,6 +150,7 @@ impl PaneLayout {
             list_max,
             detail: (rest - list).max(0.0),
             stacked: false,
+            reader_below: None,
         }
     }
 
@@ -147,6 +165,25 @@ impl PaneLayout {
         }
         self
     }
+
+    /// This layout with the reader below the list: both get all the width
+    /// beside the sidebar, and the list is `list_height` tall (clamped so
+    /// that in `panes_height` the reader keeps [`DETAIL_MIN_HEIGHT`]). A
+    /// stacked layout stays stacked.
+    pub(crate) fn below_the_list(mut self, panes_height: f32, list_height: f32) -> Self {
+        if self.stacked {
+            return self;
+        }
+        let content = self.list + self.detail;
+        let max = (panes_height - DETAIL_MIN_HEIGHT).max(MESSAGE_LIST_MIN_HEIGHT);
+        self.list = content;
+        self.detail = content;
+        self.reader_below = Some(ListHeight {
+            height: clamp(list_height, MESSAGE_LIST_MIN_HEIGHT, max),
+            max,
+        });
+        self
+    }
 }
 
 /// `value` within `min..=max`; a `max` below `min` gives `min`.
@@ -157,7 +194,10 @@ fn clamp(value: f32, min: f32, max: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::styles::{MESSAGE_LIST_WIDTH, SIDEBAR_WIDTH};
+    use crate::styles::{
+        DETAIL_MIN_HEIGHT, MESSAGE_LIST_HEIGHT, MESSAGE_LIST_MIN_HEIGHT, MESSAGE_LIST_WIDTH,
+        SIDEBAR_WIDTH,
+    };
 
     fn layout(viewport: f32) -> PaneLayout {
         PaneLayout::compute(viewport, SIDEBAR_WIDTH, MESSAGE_LIST_WIDTH, false)
@@ -233,6 +273,77 @@ mod tests {
 
         assert_eq!(layout(720.0).without_reading_pane(), layout(720.0));
         assert!(!layout(1440.0).stacked);
+    }
+
+    /// Room under the toolbar in a default-sized window.
+    const PANES: f32 = 860.0;
+
+    #[test]
+    fn below_the_list_the_list_and_reader_share_the_width_beside_the_sidebar() {
+        let wide = layout(1440.0).below_the_list(PANES, MESSAGE_LIST_HEIGHT);
+        assert!(!wide.stacked);
+        assert_eq!(wide.sidebar, Some(SIDEBAR_WIDTH));
+        assert_eq!(
+            (wide.list, wide.detail),
+            (1440.0 - SIDEBAR_WIDTH, 1440.0 - SIDEBAR_WIDTH)
+        );
+        assert_eq!(
+            wide.reader_below,
+            Some(ListHeight {
+                height: MESSAGE_LIST_HEIGHT,
+                max: PANES - DETAIL_MIN_HEIGHT,
+            })
+        );
+
+        // 760-1099px: the same split across the whole window, the sidebar
+        // an overlay.
+        let overlay = layout(900.0).below_the_list(PANES, MESSAGE_LIST_HEIGHT);
+        assert_eq!(
+            (overlay.mode, overlay.sidebar, overlay.list, overlay.detail),
+            (LayoutMode::Overlay, None, 900.0, 900.0)
+        );
+        assert!(overlay.reader_below.is_some());
+        assert_eq!(
+            layout(760.0)
+                .below_the_list(PANES, MESSAGE_LIST_HEIGHT)
+                .reader_below
+                .map(|split| split.height),
+            Some(MESSAGE_LIST_HEIGHT)
+        );
+
+        // Below 760px: one pane at a time, as beside the list.
+        let single = layout(759.0).below_the_list(PANES, MESSAGE_LIST_HEIGHT);
+        assert_eq!(single, layout(759.0));
+        assert!(single.stacked && single.reader_below.is_none());
+
+        // The other positions never split the height.
+        assert_eq!(layout(1440.0).reader_below, None);
+        assert_eq!(layout(1440.0).without_reading_pane().reader_below, None);
+    }
+
+    #[test]
+    fn the_list_height_keeps_both_panes_their_minimum() {
+        let height = |panes: f32, list: f32| {
+            layout(1440.0)
+                .below_the_list(panes, list)
+                .reader_below
+                .expect("the reader is below the list")
+        };
+        // Out-of-range heights are pinned to the limits.
+        assert_eq!(height(PANES, 5.0).height, MESSAGE_LIST_MIN_HEIGHT);
+        assert_eq!(height(PANES, 5000.0).height, PANES - DETAIL_MIN_HEIGHT);
+        assert_eq!(height(PANES, 500.0).height, 500.0);
+
+        // A shorter window clamps the saved height; a taller one gives it
+        // back, since the layout never changes what was saved.
+        assert_eq!(height(600.0, 500.0).height, 600.0 - DETAIL_MIN_HEIGHT);
+        assert_eq!(height(1200.0, 500.0).height, 500.0);
+
+        // Too short for both minimums: the list keeps its own and the
+        // drag range collapses onto it.
+        let cramped = height(300.0, 500.0);
+        assert_eq!(cramped.height, MESSAGE_LIST_MIN_HEIGHT);
+        assert_eq!(cramped.max, MESSAGE_LIST_MIN_HEIGHT);
     }
 
     #[test]

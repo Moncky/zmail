@@ -16,7 +16,7 @@ use zmail_core::{
     NewIdentity, OutgoingConfig, ProtocolKind, SyncPhase, ThemeAppearance, ThreadSnapshot,
     VirtualMailbox,
     participants::thread_participants,
-    preferences::{Density, KeymapName, TEXT_SIZES},
+    preferences::{Density, KeymapName, ReadingPanePosition, TEXT_SIZES},
     time::utc_timestamp,
 };
 use zmail_store::LocalStore;
@@ -53,6 +53,9 @@ pub(crate) enum FixtureView {
     /// The reader on a longer conversation with an attachment: the read
     /// messages collapsed, the unread one expanded.
     Reader,
+    /// The `reader` conversation with the reading pane below the message
+    /// list (Settings → Appearance → Reading pane → Below the List).
+    ReaderBottom,
     /// The same conversation with every message expanded, and the quoted
     /// text folded.
     ReaderExpanded,
@@ -223,6 +226,7 @@ impl FixtureView {
             "outbox" => Self::Outbox,
             "outbox-compact" => Self::OutboxCompact,
             "reader" => Self::Reader,
+            "reader-bottom" => Self::ReaderBottom,
             "reader-expanded" => Self::ReaderExpanded,
             "reader-long" => Self::ReaderLong,
             "reader-selection" => Self::ReaderSelection,
@@ -523,6 +527,14 @@ pub(crate) fn seed(store: &LocalStore, view: FixtureView, now: u64) -> Result<In
             InitialView::DeleteForGood(thread)
         }
         FixtureView::Reader => {
+            InitialView::Thread(thread_id(store, account_id, "inbox", "Q4 roadmap review")?)
+        }
+        FixtureView::ReaderBottom => {
+            store
+                .update_ui_preferences(|preferences| {
+                    preferences.reading_pane = ReadingPanePosition::Bottom;
+                })
+                .context("failed to save the fixture reading pane")?;
             InitialView::Thread(thread_id(store, account_id, "inbox", "Q4 roadmap review")?)
         }
         FixtureView::ReaderExpanded => {
@@ -1751,6 +1763,7 @@ mod tests {
             "outbox",
             "outbox-compact",
             "reader",
+            "reader-bottom",
             "reader-expanded",
             "reader-long",
             "reader-selection",
@@ -2104,6 +2117,22 @@ mod tests {
         // Bodies are seeded, so opening the thread never tries to fetch
         // them from a server.
         assert_eq!(store.messages_missing_bodies(thread_id)?, Some(Vec::new()));
+        Ok(())
+    }
+
+    #[test]
+    fn reader_bottom_opens_the_roadmap_thread_below_the_list() -> Result<()> {
+        let (store, initial_view) = seeded(FixtureView::ReaderBottom)?;
+        let (reader_store, reader_view) = seeded(FixtureView::Reader)?;
+        assert_eq!(initial_view, reader_view);
+        assert_eq!(
+            store.ui_preferences()?.reading_pane,
+            ReadingPanePosition::Bottom
+        );
+        assert_eq!(
+            reader_store.ui_preferences()?.reading_pane,
+            ReadingPanePosition::Right
+        );
         Ok(())
     }
 
