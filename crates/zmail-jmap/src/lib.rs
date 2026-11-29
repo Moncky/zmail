@@ -1912,7 +1912,8 @@ fn received_seconds(date: &UtcDate) -> Option<i64> {
 }
 
 /// The `Email/get` properties [`email_headers`] reads: the threading ids,
-/// Cc, and the raw `Delivered-To` and `X-Original-To` header fields.
+/// Cc, and the raw `Delivered-To`, `X-Original-To` and
+/// `Authentication-Results` header fields.
 fn header_properties() -> Vec<EmailProperty> {
     vec![
         EmailProperty::MessageId,
@@ -1921,11 +1922,15 @@ fn header_properties() -> Vec<EmailProperty> {
         EmailProperty::Cc,
         HeaderProperty::raw(DELIVERED_TO).all().into(),
         HeaderProperty::raw(ORIGINAL_TO).all().into(),
+        HeaderProperty::raw(AUTHENTICATION_RESULTS).all().into(),
     ]
 }
 
 const DELIVERED_TO: &str = "Delivered-To";
 const ORIGINAL_TO: &str = "X-Original-To";
+/// Every copy, in the order the message has them (RFC 8621 section
+/// 4.1.3), so the first is the topmost: the receiving server's.
+const AUTHENTICATION_RESULTS: &str = "Authentication-Results";
 
 /// The headers a reply is worked out from, from an email fetched with
 /// [`header_properties`].
@@ -1961,6 +1966,11 @@ fn email_headers(email: &EmailRecord) -> MessageHeaders {
             value => value,
         },
         delivered_to,
+        authentication_results: zmail_core::threading::topmost_authentication_results(
+            email
+                .header_all::<AsRaw>(AUTHENTICATION_RESULTS)
+                .unwrap_or_default(),
+        ),
     }
 }
 
@@ -2776,10 +2786,19 @@ mod tests {
             ],
             "header:Delivered-To:all": ["me+lists@work.example", " <ME+lists@work.example>"],
             "header:X-Original-To:all": ["alias@work.example"],
+            "header:Authentication-Results:all": [
+                " mx.example.net; dmarc=fail header.from=example.test",
+                " mx.example.net; dmarc=pass header.from=example.test"
+            ],
         }))
         .expect("the Email/get fixture should deserialize");
         let headers = super::email_headers(&email);
         assert!(headers.captured);
+        // The topmost field only: the receiving server's.
+        assert_eq!(
+            headers.authentication_results.as_deref(),
+            Some("mx.example.net; dmarc=fail header.from=example.test")
+        );
         assert_eq!(headers.message_id.as_deref(), Some("reply-2@example.test"));
         assert_eq!(headers.in_reply_to, ["reply-1@example.test"]);
         assert_eq!(
@@ -2800,6 +2819,7 @@ mod tests {
         assert!(bare.captured);
         assert_eq!(bare.message_id, None);
         assert!(bare.cc.is_empty() && bare.delivered_to.is_empty());
+        assert_eq!(bare.authentication_results, None);
 
         // The property names sent to the server.
         let names = super::header_properties()
@@ -2814,7 +2834,8 @@ mod tests {
                 "references",
                 "cc",
                 "header:Delivered-To:all",
-                "header:X-Original-To:all"
+                "header:X-Original-To:all",
+                "header:Authentication-Results:all"
             ]
         );
     }
