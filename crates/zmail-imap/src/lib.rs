@@ -5,6 +5,7 @@ mod connection_tests;
 mod qresync;
 #[cfg(test)]
 mod search_tests;
+pub mod sieve;
 mod stall;
 #[cfg(test)]
 mod starttls_tests;
@@ -1036,7 +1037,7 @@ enum ImapSecurity {
     ImplicitTls,
 }
 
-trait ImapIo: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug {}
+pub(crate) trait ImapIo: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug {}
 
 impl<T> ImapIo for T where T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug {}
 
