@@ -30,7 +30,9 @@ use gpui::{
 };
 use zmail_core::{
     AccountColor, DraftState, DraftSummary, OutboxJobState, OutboxJobSummary, SearchHit,
-    ThreadSummary, is_interrupted_send,
+    ThreadSummary,
+    follow_up::{FollowUpState, NO_REPLY_YET},
+    is_interrupted_send,
     key_change::{EncryptionKeyMissing, PinnedKeyChanged},
     participants::{parse_address_list, participant_names, sender_identity},
     privacy::{HIDDEN_ROW_LABEL, PlaceholderPart, placeholder_length},
@@ -91,6 +93,10 @@ pub(super) struct MessageRow {
     /// A short tag beside the subject, such as the mailbox a search hit
     /// is in.
     pub(super) label: Option<String>,
+    /// A quiet state marker beside the subject, such as "No reply yet"
+    /// on a conversation whose follow-up reminder came due. Not mail
+    /// content, so privacy mode keeps it.
+    pub(super) note: Option<&'static str>,
     /// The account the thread belongs to, in lists that span accounts
     /// (the Unified Inbox); `None` in a single account's mailbox.
     pub(super) account: Option<RowAccount>,
@@ -123,6 +129,32 @@ pub(super) fn snoozed_row(
             row.date_tooltip =
                 "Snoozed on another device, which brings it back when its time comes".to_owned();
         }
+    }
+}
+
+/// A conversation's follow-up reminder on its row (#138): one that came
+/// due with no reply says [`NO_REPLY_YET`] beside the subject, wherever
+/// the row is; in the Reminders view a waiting one's date says when it
+/// comes due. Elsewhere a waiting reminder shows nothing.
+pub(super) fn follow_up_row(
+    row: &mut MessageRow,
+    state: Option<&FollowUpState>,
+    in_reminders_view: bool,
+    now: &zmail_core::time::ZonedDateTime,
+    hour_cycle: HourCycle,
+) {
+    match state {
+        Some(FollowUpState::NoReplyYet) => row.note = Some(NO_REPLY_YET),
+        Some(FollowUpState::Waiting { remind_at }) if in_reminders_view => {
+            if let Some(at) = parse_timestamp(remind_at) {
+                row.date = zmail_core::time::format_wake_time(at, now, hour_cycle);
+                row.date_tooltip = format!(
+                    "Reminds you {} if no reply",
+                    format_full_date(&at.format_utc(), now.time_zone(), hour_cycle)
+                );
+            }
+        }
+        _ => {}
     }
 }
 
@@ -178,6 +210,7 @@ impl MessageRow {
             label: None,
             account: None,
             matches: RowMatches::default(),
+            note: None,
             hidden: false,
         }
     }
@@ -222,6 +255,7 @@ impl MessageRow {
                 hit.mailbox_name.clone()
             }),
             account: None,
+            note: None,
             hidden: false,
         }
     }
@@ -272,6 +306,7 @@ impl MessageRow {
             label: None,
             account: None,
             matches: RowMatches::default(),
+            note: None,
             hidden: false,
         }
     }
@@ -322,6 +357,7 @@ impl MessageRow {
             label: None,
             account: None,
             matches: RowMatches::default(),
+            note: None,
             hidden: false,
         }
     }
@@ -410,6 +446,9 @@ impl MessageRow {
         if let Some(account) = &self.account {
             parts.push(account.name.clone());
         }
+        if let Some(note) = self.note {
+            parts.push(note.to_lowercase());
+        }
         parts.join(", ")
     }
 
@@ -430,6 +469,9 @@ impl MessageRow {
         parts.push(self.date.clone());
         if self.has_attachments {
             parts.push("has attachments".to_owned());
+        }
+        if let Some(note) = self.note {
+            parts.push(note.to_lowercase());
         }
         parts.join(", ")
     }
@@ -1102,6 +1144,23 @@ fn status_icons(row: &MessageRow, colors: &UiColors) -> Vec<gpui::Div> {
                 .child(label),
         );
     }
+    if let Some(note) = row.note {
+        icons.push(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .debug_selector({
+                    let part = row.part("note");
+                    move || part
+                })
+                .type_style(TYPE_CAPTION)
+                .text_color(rgb(colors.muted))
+                .child(icon("bell", ICON_SIZE_SM, colors.muted))
+                .child(note),
+        );
+    }
     let glyph = |part: &str, name: &'static str, color: u32| {
         div()
             .flex_none()
@@ -1180,6 +1239,44 @@ mod tests {
             &now,
             HourCycle::H24,
         )
+    }
+
+    #[test]
+    fn a_reminder_that_came_due_says_no_reply_yet_and_a_waiting_one_says_when_in_its_view() {
+        let now = zmail_core::time::clock_at("2026-12-02T09:00:00+00:00").expect("a time");
+        let mut due = row(&thread(1, ""));
+        let date = due.date.clone();
+        follow_up_row(
+            &mut due,
+            Some(&FollowUpState::NoReplyYet),
+            false,
+            &now,
+            HourCycle::H24,
+        );
+        assert_eq!(due.note, Some(NO_REPLY_YET));
+        assert_eq!(due.date, date, "it keeps its own date");
+        assert!(due.accessible_label().ends_with(", no reply yet"));
+        assert_eq!(due.clone().hidden().note, Some(NO_REPLY_YET));
+
+        let waiting = FollowUpState::Waiting {
+            remind_at: "2026-12-04T08:00:00Z".to_owned(),
+        };
+        let mut quiet = row(&thread(1, ""));
+        follow_up_row(&mut quiet, Some(&waiting), false, &now, HourCycle::H24);
+        assert_eq!(
+            quiet,
+            row(&thread(1, "")),
+            "a waiting one is quiet elsewhere"
+        );
+
+        let mut listed = row(&thread(1, ""));
+        follow_up_row(&mut listed, Some(&waiting), true, &now, HourCycle::H24);
+        assert_eq!(listed.date, "Fri, 08:00");
+        assert_eq!(
+            listed.date_tooltip,
+            "Reminds you Fri 4 Dec 2026, 08:00 if no reply"
+        );
+        assert_eq!(listed.note, None);
     }
 
     #[test]

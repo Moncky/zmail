@@ -40,6 +40,7 @@ mod auto_replies;
 mod auto_replies_tests;
 mod connection;
 mod encryption;
+pub mod follow_ups;
 mod identities;
 mod key_trust;
 mod list_anchors;
@@ -71,6 +72,7 @@ pub use encryption::{
     encrypt_plaintext_store, move_replaced_store_aside, move_unreadable_store_aside,
     store_file_state,
 };
+pub use follow_ups::{FiredReminder, FollowUpReminder, FollowUpSettlement};
 pub use identities::{HiddenIdentity, IdentityLink, IdentityMergeReport};
 pub use lock::SyncLock;
 use merge_profile::{Lap, MergePhase};
@@ -292,6 +294,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0043_outbox_send_at",
         scheduled_sends::OUTBOX_SEND_AT_SCHEMA,
     ),
+    ("0044_follow_up_reminders", follow_ups::FOLLOW_UPS_SCHEMA),
 ];
 
 /// Failed background body fetches after which a message is skipped by the
@@ -6548,6 +6551,39 @@ fn selection_filter(selection: &MailboxSelection) -> (String, Vec<rusqlite::type
                     JOIN mailboxes AS flagged_mailbox ON flagged_mailbox.id = flagged.mailbox_id
                     WHERE flagged.is_flagged = 1
                       AND COALESCE(lower(flagged_mailbox.role), '') NOT IN ('trash', 'junk')
+                )
+                WHERE copy = 1
+            )"#
+            .to_owned(),
+            Vec::new(),
+        ),
+        // One copy of each conversation with a follow-up reminder
+        // (`follow_ups.rs`), outside Trash and Junk, preferring its Inbox
+        // copy, then the Archive, then any folder but Sent, then Sent.
+        // There are few reminders, so the walk starts from them.
+        MailboxSelection::Virtual(VirtualMailbox::Reminders) => (
+            r#"threads.id IN (
+                SELECT thread_id FROM (
+                    SELECT
+                        reminded.id AS thread_id,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY reminders.account_id, reminders.remote_thread_id
+                            ORDER BY
+                                CASE COALESCE(lower(reminded_mailbox.role), '')
+                                    WHEN 'inbox' THEN 0
+                                    WHEN 'archive' THEN 1
+                                    WHEN 'sent' THEN 3
+                                    ELSE 2
+                                END,
+                                reminded.id
+                        ) AS copy
+                    FROM follow_up_reminders AS reminders
+                    JOIN mailboxes AS reminded_mailbox
+                      ON reminded_mailbox.account_id = reminders.account_id
+                    JOIN threads AS reminded
+                      ON reminded.mailbox_id = reminded_mailbox.id
+                     AND reminded.remote_thread_id = reminders.remote_thread_id
+                    WHERE COALESCE(lower(reminded_mailbox.role), '') NOT IN ('trash', 'junk')
                 )
                 WHERE copy = 1
             )"#

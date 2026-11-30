@@ -40,7 +40,7 @@ use zmail_core::{
     DraftAttachment, DraftUpdate, MessageFlagState, NewDraft, ProtocolKind, ThreadState,
     text::count_noun,
 };
-use zmail_store::{LocalStore, ThreadBatch};
+use zmail_store::{FollowUpReminder, LocalStore, ThreadBatch};
 
 pub mod reply;
 pub mod templates;
@@ -162,6 +162,14 @@ pub enum MailEvent {
         /// longer snoozed.
         wake_at: Option<String>,
     },
+    /// A thread's follow-up reminder was set, changed or removed.
+    ReminderChanged {
+        /// The thread.
+        thread_id: i64,
+        /// When it comes due (a UTC timestamp), or `None` when it has no
+        /// reminder any more.
+        remind_at: Option<String>,
+    },
     /// A new draft was created.
     DraftCreated {
         /// The draft.
@@ -247,6 +255,13 @@ pub enum InverseOp {
         /// When it was to come back, if it was snoozed.
         wake_at: Option<String>,
     },
+    /// Put the thread's follow-up reminder back as it was, or remove it.
+    RestoreReminder {
+        /// The thread.
+        thread_id: i64,
+        /// Its reminder before the change, if it had one.
+        reminder: Option<FollowUpReminder>,
+    },
 }
 
 impl InverseOp {
@@ -254,7 +269,8 @@ impl InverseOp {
         match self {
             Self::MoveThread { thread_id, .. }
             | Self::RestoreFlags { thread_id, .. }
-            | Self::RestoreSnooze { thread_id, .. } => *thread_id,
+            | Self::RestoreSnooze { thread_id, .. }
+            | Self::RestoreReminder { thread_id, .. } => *thread_id,
         }
     }
 }
@@ -674,6 +690,81 @@ impl MailActions {
         Ok(None)
     }
 
+    /// Sets a follow-up reminder on the threads: each comes back to the
+    /// Inbox, unread and marked "No reply yet", at `remind_at` (a UTC
+    /// timestamp, as [`zmail_core::time::Stamp::format_utc`] writes it)
+    /// if nobody has replied by then, and a reply cancels it (ADR 0011,
+    /// "Follow-up reminders"). Nothing moves now. A thread with a
+    /// reminder has it replaced.
+    pub fn remind_if_no_reply(
+        &mut self,
+        thread_ids: &[i64],
+        remind_at: &str,
+        events: &mut impl FnMut(MailEvent),
+    ) -> Result<()> {
+        let now = zmail_core::time::Stamp::now().format_utc();
+        let mut change = Change::default();
+        let result = self.each_thread(
+            thread_ids,
+            &mut change,
+            events,
+            |batch, &thread_id, change| {
+                if batch.thread_state(thread_id)?.is_none() {
+                    return Ok(());
+                }
+                let was = batch.follow_up_reminder(thread_id)?;
+                batch.set_follow_up_reminder(thread_id, remind_at, &now)?;
+                change.reminder_changed(thread_id, was, Some(remind_at.to_owned()));
+                Ok(())
+            },
+        );
+        let count = change.inverses.len();
+        self.record(
+            change,
+            if count == 1 {
+                "Reminder set".to_owned()
+            } else {
+                format!("Reminders set on {}", conversations(count))
+            },
+            events,
+        );
+        result
+    }
+
+    /// Cancels the threads' follow-up reminders, waiting or come due
+    /// ("No reply yet"). Threads without one are left out.
+    pub fn cancel_reminders(
+        &mut self,
+        thread_ids: &[i64],
+        events: &mut impl FnMut(MailEvent),
+    ) -> Result<()> {
+        let mut change = Change::default();
+        let result = self.each_thread(
+            thread_ids,
+            &mut change,
+            events,
+            |batch, &thread_id, change| {
+                let Some(was) = batch.follow_up_reminder(thread_id)? else {
+                    return Ok(());
+                };
+                batch.cancel_follow_up_reminder(thread_id)?;
+                change.reminder_changed(thread_id, Some(was), None);
+                Ok(())
+            },
+        );
+        let count = change.inverses.len();
+        self.record(
+            change,
+            if count == 1 {
+                "Reminder cancelled".to_owned()
+            } else {
+                format!("Reminders cancelled on {}", conversations(count))
+            },
+            events,
+        );
+        result
+    }
+
     /// Marks a thread read because it stayed open for
     /// [`MARK_READ_DELAY`]. Opening a message is not something to undo, so
     /// no entry is recorded.
@@ -793,6 +884,16 @@ impl MailActions {
                         undone.events.push(MailEvent::ThreadSnoozed {
                             thread_id: *thread_id,
                             wake_at: wake_at.clone(),
+                        });
+                    }
+                    InverseOp::RestoreReminder {
+                        thread_id,
+                        reminder,
+                    } => {
+                        batch.restore_follow_up_reminder(*thread_id, reminder.as_ref())?;
+                        undone.events.push(MailEvent::ReminderChanged {
+                            thread_id: *thread_id,
+                            remind_at: reminder.as_ref().map(|reminder| reminder.remind_at.clone()),
                         });
                     }
                 }
@@ -1071,6 +1172,24 @@ impl Change {
         self.events.push(MailEvent::ThreadSnoozed {
             thread_id: before.id,
             wake_at: now,
+        });
+    }
+
+    /// A follow-up reminder change: the thread's reminder was `was`, and
+    /// now comes due at `now`, or is gone.
+    fn reminder_changed(
+        &mut self,
+        thread_id: i64,
+        was: Option<FollowUpReminder>,
+        now: Option<String>,
+    ) {
+        self.inverses.push(InverseOp::RestoreReminder {
+            thread_id,
+            reminder: was,
+        });
+        self.events.push(MailEvent::ReminderChanged {
+            thread_id,
+            remind_at: now,
         });
     }
 

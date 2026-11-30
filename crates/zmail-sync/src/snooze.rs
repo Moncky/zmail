@@ -1,5 +1,6 @@
 //! Snoozed conversations: making an account's Snoozed folder, and waking
-//! conversations when their time comes (#138, ADR 0011).
+//! conversations when their time comes (#138, ADR 0011). Follow-up
+//! reminders ("remind me if no reply") share the timer.
 //!
 //! The store records when each snoozed conversation comes back
 //! ([`zmail_store::snoozes`]). The process that holds the sync lock wakes
@@ -11,6 +12,14 @@
 //! of `wake.rs` and the operating system's wake events, #171). A snooze
 //! that came due while Zmail was closed wakes at its first look after
 //! start.
+//!
+//! Follow-up reminders ([`zmail_store::follow_ups`]) are settled by the
+//! same process: after each account's sync, and on the same timer, which
+//! also sleeps no longer than the next reminder's time. A reminder whose
+//! conversation got a reply is forgotten; a due one fires only once its
+//! account has synced since its time, so the timer asks for that sync
+//! and the sync settles it. Firing queues the conversation's return to
+//! the Inbox, so the account syncs again to write it back.
 
 use std::time::Duration;
 
@@ -35,6 +44,22 @@ pub(crate) fn timer_delay(next: Option<&str>, now: Stamp) -> Duration {
     Duration::from_secs(seconds.unsigned_abs()).min(SNOOZE_CHECK_INTERVAL)
 }
 
+/// The earlier of the next snooze wake and the next follow-up reminder
+/// (both stored UTC timestamps), which the timer sleeps until.
+pub(crate) fn earliest<'a>(snooze: Option<&'a str>, reminder: Option<&'a str>) -> Option<&'a str> {
+    match (snooze, reminder) {
+        (Some(snooze), Some(reminder)) => {
+            let at = |value: &str| zmail_core::time::parse_timestamp(value);
+            match (at(snooze), at(reminder)) {
+                (Some(a), Some(b)) if b < a => Some(reminder),
+                (None, Some(_)) => Some(reminder),
+                _ => Some(snooze),
+            }
+        }
+        (snooze, reminder) => snooze.or(reminder),
+    }
+}
+
 /// The time now, as the store writes wake times.
 fn now_utc() -> String {
     Stamp::now().format_utc()
@@ -46,6 +71,46 @@ impl SyncService {
     /// with the change queued for its server.
     pub fn wake_due_snoozes(&self, account_id: Option<i64>) -> Result<Vec<WokenSnooze>> {
         self.inner.store.wake_due_snoozes(&now_utc(), account_id)
+    }
+
+    /// Settles the follow-up reminders, of `account_id` only when given
+    /// (see the module docs), and asks for the syncs that follow: of each
+    /// account whose fired reminders queued a change, and of each account
+    /// in `awaiting` not asked already, which then holds the accounts
+    /// still waiting for a sync after a reminder's time.
+    pub(crate) fn settle_follow_up_reminders(
+        &self,
+        account_id: Option<i64>,
+        awaiting: &mut Vec<i64>,
+    ) -> Result<zmail_store::FollowUpSettlement> {
+        let settlement = self
+            .inner
+            .store
+            .settle_follow_up_reminders(&now_utc(), account_id)?;
+        let mut syncs = settlement
+            .fired
+            .iter()
+            .filter(|fired| fired.thread_id.is_some())
+            .map(|fired| fired.account_id)
+            .collect::<Vec<_>>();
+        for account in &settlement.awaiting_sync {
+            if !awaiting.contains(account) {
+                syncs.push(*account);
+            }
+        }
+        match account_id {
+            Some(account_id) => {
+                awaiting.retain(|account| *account != account_id);
+                awaiting.extend(settlement.awaiting_sync.iter().copied());
+            }
+            None => awaiting.clone_from(&settlement.awaiting_sync),
+        }
+        syncs.sort_unstable();
+        syncs.dedup();
+        for account in syncs {
+            self.request_sync(account);
+        }
+        Ok(settlement)
     }
 
     /// Makes sure the account has a Snoozed folder, making one on the
@@ -112,6 +177,8 @@ impl SyncService {
         let service = self.clone();
         let mut wake = self.inner.wake.subscribe();
         self.inner.handle.spawn(async move {
+            // The accounts asked to sync for a due reminder already.
+            let mut awaiting = Vec::new();
             loop {
                 if let Ok(woken) = service.wake_due_snoozes(None) {
                     let mut accounts = woken
@@ -124,8 +191,19 @@ impl SyncService {
                         service.request_sync(account_id);
                     }
                 }
+                let _ = service.settle_follow_up_reminders(None, &mut awaiting);
                 let next = service.inner.store.next_snooze_wake().ok().flatten();
-                let delay = timer_delay(next.as_deref(), Stamp::now());
+                let now = Stamp::now();
+                // A reminder already due waits for its account's sync,
+                // which settles it; the timer need not hurry for it.
+                let reminder = service
+                    .inner
+                    .store
+                    .next_follow_up_reminder()
+                    .ok()
+                    .flatten()
+                    .filter(|at| zmail_core::time::parse_timestamp(at).is_some_and(|at| at > now));
+                let delay = timer_delay(earliest(next.as_deref(), reminder.as_deref()), now);
                 tokio::select! {
                     () = tokio::time::sleep(delay) => {}
                     changed = wake.changed() => {
@@ -220,6 +298,17 @@ mod tests {
 
     fn at(rfc3339: &str) -> Stamp {
         zmail_core::time::parse_timestamp(rfc3339).expect("a time")
+    }
+
+    #[test]
+    fn the_timer_wakes_for_the_earlier_of_a_snooze_and_a_reminder() {
+        let snooze = "2026-12-03T08:00:00Z";
+        let reminder = "2026-12-02T09:30:00Z";
+        assert_eq!(earliest(Some(snooze), Some(reminder)), Some(reminder));
+        assert_eq!(earliest(Some(reminder), Some(snooze)), Some(reminder));
+        assert_eq!(earliest(None, Some(snooze)), Some(snooze));
+        assert_eq!(earliest(Some(snooze), None), Some(snooze));
+        assert_eq!(earliest(None, None), None);
     }
 
     #[test]
