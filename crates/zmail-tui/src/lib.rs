@@ -42,6 +42,7 @@ mod outbox;
 mod palette;
 mod pane;
 mod paths;
+mod snooze;
 mod terminal;
 mod text;
 mod triage;
@@ -101,6 +102,14 @@ pub struct Launch {
     pub keymap: Option<std::path::PathBuf>,
 }
 
+/// The clock the terminal UI runs with: the system time zone, with its
+/// daylight-saving rules, so a date shows at its own offset and a snooze
+/// time picked or typed for after the clocks change comes back at that
+/// local time, as in the desktop app.
+pub(crate) fn system_clock() -> app::Clock {
+    Arc::new(zmail_core::time::now)
+}
+
 /// Runs the terminal UI until the user quits.
 pub fn run(launch: Launch) -> Result<()> {
     let (notifier, arrivals) = TerminalNotifier::new();
@@ -118,7 +127,7 @@ pub fn run(launch: Launch) -> Result<()> {
         sync: launch.sync,
         runtime: Some(launch.runtime),
         env: Environment::detect(),
-        clock: Arc::new(zmail_core::time::now_at_fixed_offset),
+        clock: system_clock(),
         hour_cycle: HourCycle::from_env(),
         version: launch.version,
         arrivals: Some(arrivals),
