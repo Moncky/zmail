@@ -286,8 +286,20 @@ impl SidebarView {
         }
 
         rows.push(SidebarRow::Section(Section::Favourites));
+        rows.push(item(SidebarItem::Virtual(VirtualMailbox::Flagged), 0));
+        // Snoozed conversations in every account, once an account has a
+        // Snoozed folder (its first snooze makes one).
+        if state
+            .mailboxes
+            .iter()
+            .any(|mailbox| mailbox.role == Some(MailboxRole::Snoozed))
+        {
+            rows.push(item(
+                SidebarItem::Virtual(VirtualMailbox::Unified(MailboxRole::Snoozed)),
+                0,
+            ));
+        }
         rows.extend([
-            item(SidebarItem::Virtual(VirtualMailbox::Flagged), 0),
             item(SidebarItem::Drafts, 0),
             item(
                 SidebarItem::Virtual(VirtualMailbox::Unified(MailboxRole::Sent)),
@@ -1186,6 +1198,7 @@ fn mailbox_row_id(mailbox_id: i64) -> SharedString {
 pub(crate) fn mailbox_icon_name(role: Option<MailboxRole>) -> &'static str {
     match role {
         Some(MailboxRole::Inbox) => "inbox",
+        Some(MailboxRole::Snoozed) => "clock",
         Some(MailboxRole::Drafts) => "file-text",
         Some(MailboxRole::Sent) => "send",
         Some(MailboxRole::Archive) => "archive",

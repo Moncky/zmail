@@ -101,6 +101,31 @@ pub(super) struct MessageRow {
     pub(super) hidden: bool,
 }
 
+/// A row of the Snoozed view: its date says when it comes back, from
+/// `wake_at` (the stored UTC timestamp), or, for one snoozed on another
+/// device with no time here, that the other device has it.
+pub(super) fn snoozed_row(
+    row: &mut MessageRow,
+    wake_at: Option<&String>,
+    now: &zmail_core::time::ZonedDateTime,
+    hour_cycle: HourCycle,
+) {
+    match wake_at.and_then(|wake_at| parse_timestamp(wake_at)) {
+        Some(wake) => {
+            row.date = zmail_core::time::format_wake_time(wake, now, hour_cycle);
+            row.date_tooltip = format!(
+                "Comes back {}",
+                format_full_date(&wake.format_utc(), now.time_zone(), hour_cycle)
+            );
+        }
+        None => {
+            row.date = "Other device".to_owned();
+            row.date_tooltip =
+                "Snoozed on another device, which brings it back when its time comes".to_owned();
+        }
+    }
+}
+
 /// The colour of a row's snippet line.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum SnippetTone {
@@ -1136,6 +1161,31 @@ mod tests {
             &now,
             HourCycle::H24,
         )
+    }
+
+    #[test]
+    fn a_snoozed_row_says_when_it_comes_back_or_that_it_was_snoozed_elsewhere() {
+        let now = zmail_core::time::clock_at("2026-12-02T09:00:00+00:00").expect("a time");
+        let mut here = row(&thread(1, ""));
+        snoozed_row(
+            &mut here,
+            Some(&"2026-12-03T08:00:00Z".to_owned()),
+            &now,
+            HourCycle::H24,
+        );
+        assert_eq!(here.date, "Tomorrow, 08:00");
+        assert_eq!(here.date_tooltip, "Comes back Thu 3 Dec 2026, 08:00");
+        assert_eq!(here.label, None);
+
+        let mut elsewhere = row(&thread(1, ""));
+        snoozed_row(&mut elsewhere, None, &now, HourCycle::H24);
+        assert_eq!(elsewhere.date, "Other device");
+        assert!(
+            elsewhere
+                .date_tooltip
+                .starts_with("Snoozed on another device")
+        );
+        assert_eq!(elsewhere.label, None);
     }
 
     #[test]

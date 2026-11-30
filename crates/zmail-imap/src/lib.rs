@@ -808,6 +808,93 @@ pub async fn empty_trash(
     }
 }
 
+/// The account's Snoozed folder (#138, ADR 0011): the mailbox marked
+/// `\Snoozed` (RFC 9979) or named "Snoozed", made on the server when
+/// there is none. Returns it as an empty snapshot for the store to add
+/// before the next sync lists it.
+///
+/// The new folder is `Snoozed` at the top, or `INBOX.Snoozed` (with the
+/// server's delimiter) when the server keeps its folders under INBOX, as
+/// Courier and some cPanel servers do. It is subscribed, for clients that
+/// show subscribed folders only.
+pub async fn ensure_snoozed_mailbox(target: &SyncTarget, secret: &str) -> Result<MailboxSnapshot> {
+    if target.protocol != ProtocolKind::Imap {
+        bail!("IMAP adapter received a non-IMAP sync target");
+    }
+
+    let endpoint = parse_endpoint(&target.endpoint)?;
+    let mut session = connect_session(&endpoint, &target.username, secret, target.auth).await?;
+    let names = list_mailboxes(&mut session).await?;
+    let listings = mailbox_listings(&names);
+    if let Some((name, listing)) = names
+        .iter()
+        .zip(&listings)
+        .find(|(_, listing)| listing.role.as_deref() == Some("snoozed"))
+    {
+        let snapshot = MailboxSnapshot {
+            name: name.name().to_owned(),
+            role: listing.role.clone(),
+            delimiter: listing.delimiter.clone(),
+            parent: listing.parent.clone(),
+            threads: Vec::new(),
+        };
+        let _ = session.logout().await;
+        return Ok(snapshot);
+    }
+
+    let (name, delimiter, parent) = snoozed_folder_name(
+        &names
+            .iter()
+            .zip(&listings)
+            .map(|(name, listing)| (name.name(), listing))
+            .collect::<Vec<_>>(),
+    );
+    session
+        .create(&name)
+        .await
+        .with_context(|| format!("failed to create the {name} folder"))?;
+    // A server without subscriptions still made the folder.
+    let _ = session.subscribe(&name).await;
+    let _ = session.logout().await;
+    Ok(MailboxSnapshot {
+        name,
+        role: Some("snoozed".to_owned()),
+        delimiter,
+        parent,
+        threads: Vec::new(),
+    })
+}
+
+/// Where a new Snoozed folder goes among the listed mailboxes: its name,
+/// delimiter and parent. Under INBOX when every folder with a role other
+/// than the Inbox is there; at the top otherwise.
+fn snoozed_folder_name(
+    listed: &[(&str, &MailboxListing)],
+) -> (String, Option<String>, Option<String>) {
+    let mut special = listed
+        .iter()
+        .filter(|(_, listing)| listing.role.as_deref().is_some_and(|role| role != "inbox"))
+        .peekable();
+    let under_inbox = special.peek().is_some()
+        && special.all(|(_, listing)| {
+            listing
+                .parent
+                .as_deref()
+                .is_some_and(|parent| parent.eq_ignore_ascii_case("INBOX"))
+        });
+    let delimiter = listed
+        .iter()
+        .find_map(|(_, listing)| listing.delimiter.clone());
+    match (under_inbox, &delimiter) {
+        (true, Some(delimiter)) if delimiter == "." || delimiter == "/" => (
+            format!("INBOX{delimiter}Snoozed"),
+            Some(delimiter.clone()),
+            Some("INBOX".to_owned()),
+        ),
+        _ => ("Snoozed".to_owned(), delimiter, None),
+    }
+}
+
 /// Applies queued mailbox operations to the live IMAP account.
 ///
 /// Read and flag operations translate to `UID STORE`, move operations to
@@ -2180,6 +2267,8 @@ fn special_use_role(attributes: &[NameAttribute<'_>]) -> Option<&'static str> {
         NameAttribute::Archive | NameAttribute::All => Some("archive"),
         NameAttribute::Junk => Some("junk"),
         NameAttribute::Trash => Some("trash"),
+        // RFC 9979, which imap-proto does not know yet.
+        NameAttribute::Extension(name) if name.eq_ignore_ascii_case("\\Snoozed") => Some("snoozed"),
         _ => None,
     })
 }
@@ -2192,6 +2281,9 @@ fn guess_role(mailbox_name: &str) -> Option<String> {
         "drafts" => Some("drafts".to_owned()),
         "trash" | "deleted items" => Some("trash".to_owned()),
         "junk" | "spam" => Some("junk".to_owned()),
+        // The folder Zmail makes where the server has no `\Snoozed` one,
+        // under INBOX on servers that keep every folder there.
+        "snoozed" | "inbox.snoozed" | "inbox/snoozed" => Some("snoozed".to_owned()),
         _ => None,
     }
 }
@@ -3024,6 +3116,81 @@ mod tests {
             "legacy checkpoints resume after the flag map"
         );
         assert_eq!(resume_uid(None, &empty), 0);
+    }
+
+    #[test]
+    fn the_snoozed_folder_is_found_by_its_attribute_or_name() {
+        assert_eq!(
+            special_use_role(&[NameAttribute::Extension(std::borrow::Cow::Borrowed(
+                "\\snoozed"
+            ))]),
+            Some("snoozed")
+        );
+        assert_eq!(
+            special_use_role(&[NameAttribute::Extension(std::borrow::Cow::Borrowed(
+                "\\Scheduled"
+            ))]),
+            None
+        );
+        assert_eq!(guess_role("Snoozed").as_deref(), Some("snoozed"));
+        assert_eq!(guess_role("INBOX.Snoozed").as_deref(), Some("snoozed"));
+        assert_eq!(guess_role("Projects/Snoozed"), None);
+        // A folder the user called Snoozed does not compete with the
+        // server's own.
+        let roles = mailbox_roles(&[
+            ("Snoozed", &[]),
+            (
+                "Later",
+                &[NameAttribute::Extension(std::borrow::Cow::Borrowed(
+                    "\\Snoozed",
+                ))],
+            ),
+        ]);
+        assert_eq!(roles, [None, Some("snoozed".to_owned())]);
+    }
+
+    #[test]
+    fn a_new_snoozed_folder_goes_where_the_servers_folders_are() {
+        let listing = |role: Option<&str>, parent: Option<&str>| super::MailboxListing {
+            role: role.map(str::to_owned),
+            delimiter: Some(".".to_owned()),
+            parent: parent.map(str::to_owned),
+        };
+        let courier = [
+            ("INBOX", listing(Some("inbox"), None)),
+            ("INBOX.Sent", listing(Some("sent"), Some("INBOX"))),
+            ("INBOX.Trash", listing(Some("trash"), Some("INBOX"))),
+            ("INBOX.Projects", listing(None, Some("INBOX"))),
+        ];
+        let listed = courier
+            .iter()
+            .map(|(name, listing)| (*name, listing))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            super::snoozed_folder_name(&listed),
+            (
+                "INBOX.Snoozed".to_owned(),
+                Some(".".to_owned()),
+                Some("INBOX".to_owned())
+            )
+        );
+        let dovecot = [
+            ("INBOX", listing(Some("inbox"), None)),
+            ("Sent", listing(Some("sent"), None)),
+            ("INBOX.Projects", listing(None, Some("INBOX"))),
+        ];
+        let listed = dovecot
+            .iter()
+            .map(|(name, listing)| (*name, listing))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            super::snoozed_folder_name(&listed),
+            ("Snoozed".to_owned(), Some(".".to_owned()), None)
+        );
+        assert_eq!(
+            super::snoozed_folder_name(&[]),
+            ("Snoozed".to_owned(), None, None)
+        );
     }
 
     #[test]
