@@ -62,8 +62,9 @@ impl CheckFailure {
     /// What the provider needs, when a refused sign-in is likely to be
     /// that: Google, iCloud and Fastmail refuse the account's own password
     /// and need an app password; Microsoft 365 refuses passwords and needs
-    /// OAuth2. `provider` is the one chosen in the form, if any; otherwise
-    /// it is read from the account's servers and address
+    /// OAuth2, and refuses an OAuth2 token for sending while SMTP AUTH is
+    /// turned off. `provider` is the one chosen in the form, if any;
+    /// otherwise it is read from the account's servers and address
     /// ([`providers::provider_for_account`]). Every frontend shows it under
     /// [`Self::summary`].
     pub fn provider_help(
@@ -71,10 +72,19 @@ impl CheckFailure {
         account: &NewAccount,
         provider: Option<Provider>,
     ) -> Option<&'static str> {
-        if !self.refused || account.auth != AuthKind::Password {
+        if !self.refused {
             return None;
         }
-        let provider = provider.or_else(|| providers::provider_for_account(account))?;
+        let provider = || provider.or_else(|| providers::provider_for_account(account));
+        if account.auth == AuthKind::OAuth2 {
+            return (self.part == CheckPart::Outgoing
+                && provider().is_some_and(Provider::needs_oauth2))
+            .then_some(providers::SMTP_AUTH_HELP);
+        }
+        if account.auth != AuthKind::Password {
+            return None;
+        }
+        let provider = provider()?;
         if provider.needs_oauth2() {
             return Some(providers::OAUTH_ONLY_HELP);
         }
@@ -443,5 +453,45 @@ mod tests {
             AuthKind::OAuth2,
         );
         assert_eq!(failure(true).provider_help(&outlook, None), None);
+    }
+
+    /// Microsoft 365 refuses an OAuth2 token for sending while SMTP AUTH
+    /// is turned off for the organisation or the mailbox, which is the
+    /// default for new tenants: the help names it.
+    #[test]
+    fn a_refused_token_for_sending_on_microsoft_365_names_smtp_auth() {
+        let outgoing = CheckFailure {
+            part: CheckPart::Outgoing,
+            server: "smtp.office365.com:587".to_owned(),
+            message: "535 5.7.139 Authentication unsuccessful, SmtpClientAuthentication is disabled for the Tenant.".to_owned(),
+            refused: true,
+        };
+        let outlook = account_on(
+            "outlook.office365.com",
+            "jane@example.com",
+            AuthKind::OAuth2,
+        );
+        let help = outgoing
+            .provider_help(&outlook, None)
+            .expect("Microsoft's help");
+        assert!(help.contains("SMTP AUTH"), "{help}");
+        assert!(help.starts_with("Microsoft 365"), "{help}");
+        // By the provider chosen in the form, too.
+        let own_domain = account_on("mail.example.test", "jane@example.test", AuthKind::OAuth2);
+        assert_eq!(
+            outgoing.provider_help(&own_domain, Some(Provider::Microsoft365)),
+            Some(help)
+        );
+        // Not for another provider's refused token.
+        let gmail = account_on("imap.gmail.com", "jane@gmail.com", AuthKind::OAuth2);
+        assert_eq!(outgoing.provider_help(&gmail, None), None);
+        // The summary comes first, then the help.
+        assert!(
+            outgoing
+                .summary_with_help(&outlook, None)
+                .ends_with(&format!(". {help}")),
+            "{}",
+            outgoing.summary_with_help(&outlook, None)
+        );
     }
 }
