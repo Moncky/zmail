@@ -25,35 +25,50 @@ use crate::{
     message::{INTERNAL_ID_DOMAIN, build_rfc822, decrypt_message},
 };
 
+/// The bodies one hydration fetched.
+#[derive(Debug, Default)]
+pub struct FetchedBodies {
+    /// The bodies, by Proton message ID, in the shape the store takes.
+    pub bodies: Vec<(String, HydratedBody)>,
+    /// The batch stopped at [`HYDRATION_BATCH_BYTES`] with messages still
+    /// to download, which the next hydration fetches: the reader says
+    /// there is more to download (#641).
+    pub more_to_download: bool,
+}
+
 /// Fetches, decrypts and parses the bodies of the given messages, in the
 /// shape the store takes. Messages that no longer exist on the server are
 /// left out; the next sync removes them. So are the messages past the
-/// batch's [`HYDRATION_BATCH_BYTES`], which the next hydration fetches; a
-/// first message larger than that on its own is an error.
+/// batch's [`HYDRATION_BATCH_BYTES`], which the next hydration fetches
+/// ([`FetchedBodies::more_to_download`]); a first message larger than that
+/// on its own is an error.
 pub async fn fetch_message_bodies(
     target: &SyncTarget,
     session: &ProtonSession,
     mailbox_name: &str,
     message_ids: &[String],
-) -> Result<Vec<(String, HydratedBody)>> {
+) -> Result<FetchedBodies> {
     if target.protocol != ProtocolKind::Proton {
         bail!("Proton adapter received a non-Proton sync target");
     }
     if message_ids.is_empty() {
-        return Ok(Vec::new());
+        return Ok(FetchedBodies::default());
     }
     let client = session.client();
     let keys = session.unlocked_keys().await?;
 
     // Rule 1: the network phase finishes before any decryption starts.
-    let downloaded = download(client, message_ids).await?;
+    let Batch {
+        downloaded,
+        more_to_download,
+    } = download(client, message_ids).await?;
 
     let mailbox_name = mailbox_name.to_owned();
     // Attachments are written through the store's blob store, which
     // encrypts them (ADR 0005): decrypted Proton mail never sits on disk in
     // plaintext.
     let blobs = target.blobs.clone();
-    tokio::task::spawn_blocking(move || {
+    let bodies = tokio::task::spawn_blocking(move || {
         downloaded
             .into_iter()
             .map(|(message, attachments)| {
@@ -74,7 +89,11 @@ pub async fn fetch_message_bodies(
             .collect()
     })
     .await
-    .context("the decryption task stopped")
+    .context("the decryption task stopped")?;
+    Ok(FetchedBodies {
+        bodies,
+        more_to_download,
+    })
 }
 
 /// The most encrypted mail one hydration batch holds (256 MiB: message
@@ -87,9 +106,18 @@ pub(crate) const HYDRATION_BATCH_BYTES: usize = 256 << 20;
 /// A message and its attachments' encrypted data, as downloaded.
 type Downloaded = (Message, Vec<Vec<u8>>);
 
+/// What the network phase downloaded.
+#[derive(Debug)]
+struct Batch {
+    /// Each message with its attachments' encrypted data.
+    downloaded: Vec<Downloaded>,
+    /// The batch stopped at its budget with messages still to download.
+    more_to_download: bool,
+}
+
 /// The network phase: each message with its attachments' encrypted data,
 /// within [`HYDRATION_BATCH_BYTES`].
-async fn download(client: &Client, message_ids: &[String]) -> Result<Vec<Downloaded>> {
+async fn download(client: &Client, message_ids: &[String]) -> Result<Batch> {
     download_within(client, message_ids, HYDRATION_BATCH_BYTES).await
 }
 
@@ -97,14 +125,11 @@ async fn download(client: &Client, message_ids: &[String]) -> Result<Vec<Downloa
 /// over `budget` bytes, by the sizes Proton gives for its body and
 /// attachments or by the bytes that arrive. The messages after that are
 /// left out, still to be hydrated: the next hydration of the thread fetches
-/// them. Nothing is decrypted until the batch is complete (rule 1), so the
-/// batch is cut short before decryption, never between decryptions. A
-/// first message that does not fit on its own is an error.
-async fn download_within(
-    client: &Client,
-    message_ids: &[String],
-    budget: usize,
-) -> Result<Vec<Downloaded>> {
+/// them, and the batch says it has more to download. Nothing is decrypted
+/// until the batch is complete (rule 1), so the batch is cut short before
+/// decryption, never between decryptions. A first message that does not
+/// fit on its own is an error.
+async fn download_within(client: &Client, message_ids: &[String], budget: usize) -> Result<Batch> {
     let too_large = |message_id: &str| {
         anyhow::anyhow!(
             "Proton message {message_id} is too large to download: over the \
@@ -113,6 +138,7 @@ async fn download_within(
     };
     let mut downloaded: Vec<Downloaded> = Vec::with_capacity(message_ids.len());
     let mut used = 0usize;
+    let mut more_to_download = false;
     'messages: for message_id in message_ids {
         let message = match client.get_message(message_id).await {
             Ok(message) => message,
@@ -128,6 +154,7 @@ async fn download_within(
             if downloaded.is_empty() {
                 return Err(too_large(message_id));
             }
+            more_to_download = true;
             break;
         }
         let mut size = message.body.len();
@@ -140,6 +167,7 @@ async fn download_within(
                 if downloaded.is_empty() {
                     return Err(too_large(message_id));
                 }
+                more_to_download = true;
                 break 'messages;
             }
             attachments.push(data);
@@ -149,7 +177,10 @@ async fn download_within(
         used += size.max(declared);
         downloaded.push((message, attachments));
     }
-    Ok(downloaded)
+    Ok(Batch {
+        downloaded,
+        more_to_download,
+    })
 }
 
 /// The headers of a rebuilt Proton message as the store keeps them:
@@ -251,7 +282,7 @@ mod tests {
         .await
     }
 
-    async fn downloaded(server: &MockServer, ids: &[&str]) -> Result<Vec<(Message, Vec<Vec<u8>>)>> {
+    async fn downloaded(server: &MockServer, ids: &[&str]) -> Result<Batch> {
         let manager =
             Manager::new(zmail_proton_api::mock::config(&server.url, None)).expect("manager");
         let client = manager.new_client("uid", "access", "refresh");
@@ -271,7 +302,8 @@ mod tests {
     }
 
     // Issue #462: a batch stops at its byte budget; the messages after it
-    // are left for the next hydration.
+    // are left for the next hydration. Issue #641: the batch says so, so
+    // the reader can say there is more to download.
     #[tokio::test]
     async fn a_batch_stops_at_its_byte_budget() {
         static MESSAGES: [(&str, &[i64]); 2] = [
@@ -281,12 +313,28 @@ mod tests {
         let server = server(&MESSAGES).await;
         let batch = downloaded(&server, &["m1", "m2"]).await.expect("m1 fits");
         let ids: Vec<&str> = batch
+            .downloaded
             .iter()
             .map(|(message, _)| message.metadata.id.as_str())
             .collect();
         assert_eq!(ids, ["m1"], "m2 would take the batch over its budget");
-        assert_eq!(batch[0].1.len(), 2);
+        assert_eq!(batch.downloaded[0].1.len(), 2);
         assert_eq!(attachment_requests(&server, "m2"), 0);
+        assert!(batch.more_to_download, "m2 is still to download");
+    }
+
+    // Issue #641: a batch that holds every message has nothing more to
+    // download, and neither does one whose missing message is gone from
+    // the server.
+    #[tokio::test]
+    async fn a_batch_that_holds_every_message_has_nothing_more_to_download() {
+        static MESSAGES: [(&str, &[i64]); 2] = [("m1", &[MIB]), ("m2", &[MIB])];
+        let server = server(&MESSAGES).await;
+        let batch = downloaded(&server, &["m1", "gone", "m2"])
+            .await
+            .expect("both fit");
+        assert_eq!(batch.downloaded.len(), 2);
+        assert!(!batch.more_to_download);
     }
 
     #[tokio::test]
@@ -305,10 +353,12 @@ mod tests {
             .await
             .expect("m1 and m2");
         let listed: Vec<&str> = batch
+            .downloaded
             .iter()
             .map(|(message, _)| message.metadata.id.as_str())
             .collect();
         assert_eq!(listed, ["m1", "m2"]);
+        assert!(batch.more_to_download, "m3 is still to download");
 
         let error = download_within(&client, &ids, 30)
             .await
