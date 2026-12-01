@@ -7,7 +7,9 @@
 //! the GUI's background thread. A terminal UI owns the screen, so it uses
 //! [`BrowserSignIn`] instead: it shows [`BrowserSignIn::url`] itself (and
 //! opens it with the system's opener), then waits with
-//! [`BrowserSignIn::wait`] off its event loop.
+//! [`BrowserSignIn::wait`] off its event loop. The loopback listener is
+//! bound when the sign-in starts, before the URL is shown, so the
+//! browser's redirect never arrives before Zmail listens (#649).
 //!
 //! The redirect goes to `127.0.0.1` on the machine running Zmail, so it
 //! only works when the browser runs there too. Over SSH it can't reach a
@@ -17,11 +19,12 @@
 //! Zmail ships no OAuth client ID or secret of its own: the user brings
 //! their own client (`crate::google` has the guide for Gmail).
 
+use std::net::TcpListener;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use zmail_auth::{AuthorizationRequest, OAuth2Client, TokenSet};
@@ -35,12 +38,22 @@ pub const REDIRECT_TIMEOUT: Duration = Duration::from_secs(300);
 pub const REMOTE_LOOPBACK_NOTE: &str = "This terminal is connected over SSH. Your browser sends the sign-in back to 127.0.0.1 on the computer the browser runs on, so it can't reach Zmail on this machine. Use an app password instead, or add the account on the computer you're sitting at.";
 
 /// An OAuth2 browser sign-in under way: its authorization request, made
-/// once, and the client it is for.
+/// once, the client it is for, and the loopback listener the redirect
+/// comes back to.
 pub struct BrowserSignIn {
     client: OAuth2Client,
     request: AuthorizationRequest,
     cancelled: Arc<AtomicBool>,
+    /// Bound when the sign-in starts; `None` when the port was still
+    /// taken then, so [`Self::wait`] tries again.
+    listener: Option<TcpListener>,
 }
+
+/// How long [`BrowserSignIn::wait`] keeps trying to bind a redirect port
+/// that was taken when the sign-in started: long enough for the wait of
+/// a sign-in just cancelled (Back, then trying again) to notice and free
+/// it, which takes it at most a poll interval.
+const REBIND_FOR: Duration = Duration::from_secs(2);
 
 /// Stops a [`BrowserSignIn::wait`] from another thread, freeing the
 /// loopback port at once rather than when the wait times out.
@@ -68,13 +81,27 @@ impl std::fmt::Debug for BrowserSignIn {
 }
 
 impl BrowserSignIn {
-    /// Starts a sign-in for `client`: a fresh state and PKCE pair.
+    /// Starts a sign-in for `client`: a fresh state and PKCE pair, and the
+    /// loopback listener bound on its redirect port.
     pub fn new(client: OAuth2Client) -> Self {
+        let listener = client.bind_redirect_listener().ok();
+        Self::start(client, listener)
+    }
+
+    /// Starts a sign-in whose redirect listener the caller has already
+    /// bound, on the client's redirect port (a test binds port 0 and
+    /// builds the client for the port it got).
+    pub fn with_listener(client: OAuth2Client, listener: TcpListener) -> Self {
+        Self::start(client, Some(listener))
+    }
+
+    fn start(client: OAuth2Client, listener: Option<TcpListener>) -> Self {
         let request = client.authorization_request();
         Self {
             client,
             request,
             cancelled: Arc::new(AtomicBool::new(false)),
+            listener,
         }
     }
 
@@ -98,11 +125,15 @@ impl BrowserSignIn {
     /// Waits for the redirect (up to `timeout`, or until cancelled), checks
     /// its state and exchanges the code for tokens. Blocks; run it off the
     /// UI thread.
-    pub fn wait(self, timeout: Duration) -> Result<(OAuth2Client, TokenSet)> {
+    pub fn wait(mut self, timeout: Duration) -> Result<(OAuth2Client, TokenSet)> {
         let cancelled = self.cancelled.clone();
+        let listener = match self.listener.take() {
+            Some(listener) => listener,
+            None => self.rebind().context("the browser sign-in didn't finish")?,
+        };
         let code = self
             .client
-            .listen_for_redirect_until(&self.request.state, timeout, || {
+            .listen_for_redirect_on(listener, &self.request.state, timeout, || {
                 cancelled.load(Ordering::Relaxed)
             })
             .context("the browser sign-in didn't finish")?;
@@ -111,6 +142,23 @@ impl BrowserSignIn {
             .exchange_code(&code, &self.request.pkce)
             .context("the provider didn't accept the sign-in")?;
         Ok((self.client, tokens))
+    }
+}
+
+impl BrowserSignIn {
+    /// Binds the redirect port that was taken when the sign-in started,
+    /// trying for [`REBIND_FOR`].
+    fn rebind(&self) -> Result<TcpListener> {
+        let until = Instant::now() + REBIND_FOR;
+        loop {
+            match self.client.bind_redirect_listener() {
+                Ok(listener) => return Ok(listener),
+                Err(_) if Instant::now() < until && !self.cancelled.load(Ordering::Relaxed) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 }
 
@@ -126,7 +174,7 @@ pub fn over_ssh() -> bool {
 mod tests {
     use std::io::{Read as _, Write as _};
     use std::net::{TcpListener, TcpStream};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use zmail_auth::OAuth2Client;
 
@@ -165,23 +213,16 @@ mod tests {
 
     #[test]
     fn a_redirect_with_the_wrong_state_is_refused() {
-        let port = free_port();
-        let sign_in = BrowserSignIn::new(client(port));
+        // Bound before the sign-in starts (#649), so the forged redirect
+        // below connects at once, whenever the wait gets going.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a listener binds");
+        let port = listener.local_addr().expect("its address").port();
+        let sign_in = BrowserSignIn::with_listener(client(port), listener);
         let cancel = sign_in.canceller();
         // A forged state is answered with a 400 and the wait goes on; the
         // test ends it by cancelling, so the deadline never matters.
         let waiting = std::thread::spawn(move || sign_in.wait(Duration::from_secs(30)));
-        // The listener binds when waiting starts; retry until it does.
-        let started = Instant::now();
-        let mut stream = loop {
-            match TcpStream::connect(("127.0.0.1", port)) {
-                Ok(connected) => break connected,
-                Err(_) if started.elapsed() < Duration::from_secs(10) => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Err(error) => panic!("the listener never came up: {error}"),
-            }
-        };
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the listener is bound");
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .expect("the read timeout is set");
@@ -204,6 +245,24 @@ mod tests {
             .expect("the wait ends")
             .expect_err("a forged state never signs in");
         assert!(format!("{error:#}").contains("cancelled"), "{error:#}");
+    }
+
+    /// The sign-in binds its listener when it starts, before the URL is
+    /// shown or the browser opened, so the browser's redirect can never
+    /// arrive before Zmail listens (#649).
+    #[test]
+    fn a_sign_in_listens_from_the_start() {
+        let port = free_port();
+        let sign_in = BrowserSignIn::new(client(port));
+        assert!(
+            TcpListener::bind(("127.0.0.1", port)).is_err(),
+            "the redirect port is taken as soon as the sign-in starts"
+        );
+        drop(sign_in);
+        assert!(
+            TcpListener::bind(("127.0.0.1", port)).is_ok(),
+            "and freed with it"
+        );
     }
 
     #[test]
