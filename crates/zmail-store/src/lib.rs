@@ -47,6 +47,8 @@ pub mod follow_ups;
 mod follow_ups_scale_tests;
 mod identities;
 mod key_trust;
+#[cfg(test)]
+mod list_anchor_scale_tests;
 mod list_anchors;
 #[cfg(test)]
 mod list_page_tests;
@@ -313,6 +315,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0048_flagged_conversation_index",
         FLAGGED_CONVERSATION_INDEX_SCHEMA,
+    ),
+    (
+        "0049_thread_list_changes",
+        list_anchors::THREAD_LIST_CHANGES_SCHEMA,
     ),
 ];
 
