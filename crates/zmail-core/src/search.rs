@@ -31,7 +31,7 @@
 //! escaped FTS5 expression, and the protocol adapters map them onto IMAP
 //! `SEARCH` keys and JMAP `Email/query` filters.
 
-use std::ops::Range;
+use std::{ops::Range, time::Duration};
 
 use crate::time::{Date, TimeZone};
 
@@ -243,6 +243,67 @@ impl SearchQuery {
             !clause.negated
                 && matches!(&clause.term, SearchTerm::Text(text) if text.is_searchable())
         })
+    }
+}
+
+/// The longest last word, in characters, that live search leaves out
+/// while the user is typing ([`live_query`]).
+pub const SHORT_PREFIX_CHARS: usize = 2;
+
+/// How long typing must pause, counted from the last edit, before live
+/// search runs a query whose last word it left out ([`live_query`]): long
+/// enough that typing at a steady pace never waits for it, short enough
+/// that a deliberate one- or two-letter search answers soon after.
+pub const SHORT_PREFIX_SETTLE: Duration = Duration::from_millis(600);
+
+impl SearchClause {
+    /// Whether the clause asks the full-text index for a prefix of one or
+    /// two characters ([`SHORT_PREFIX_CHARS`]): an unquoted word, or the
+    /// unquoted value of `from:`, `to:` or `subject:`, negated or not,
+    /// whose last token is that short. The index matches the last token
+    /// of an unquoted word as a prefix (`o'n` is `o` then a prefix `n`),
+    /// and a prefix that short has to merge the entries of every indexed
+    /// term starting with it: about 90 ms over 100,000 conversations and
+    /// a second over a million (#670), where a longer one takes 20 ms.
+    ///
+    /// Tokens are split on characters that are not letters or digits, as
+    /// the index's tokenizer splits them. Quoted text matches whole words,
+    /// not a prefix, and the other operators never read the text index,
+    /// so neither is ever a short prefix.
+    pub fn is_short_prefix(&self) -> bool {
+        let text = match &self.term {
+            SearchTerm::Text(text)
+            | SearchTerm::From(text)
+            | SearchTerm::To(text)
+            | SearchTerm::Subject(text) => text,
+            _ => return false,
+        };
+        if text.phrase {
+            return false;
+        }
+        text.value
+            .split(|ch: char| !ch.is_alphanumeric())
+            .rfind(|token| !token.is_empty())
+            .is_some_and(|token| token.chars().count() <= SHORT_PREFIX_CHARS)
+    }
+}
+
+/// What live search runs while the user is still typing `input`: the text
+/// without its last clause when that is a short prefix
+/// ([`SearchClause::is_short_prefix`]), so `budget r` runs as `budget`;
+/// otherwise the whole text. Surrounding whitespace is trimmed, and a
+/// space after the short word does not complete it (`budget r ` also runs
+/// as `budget`). Only the last clause is left out: an earlier short word
+/// was finished, and runs as typed. Empty when the short word is all
+/// there is.
+///
+/// The whole text still runs once typing pauses for
+/// [`SHORT_PREFIX_SETTLE`], or at once on Enter; the frontends do that.
+pub fn live_query(input: &str) -> &str {
+    let trimmed = input.trim();
+    match SearchQuery::parse_spans(trimmed).pop() {
+        Some((span, clause)) if clause.is_short_prefix() => trimmed[..span.start].trim_end(),
+        _ => trimmed,
     }
 }
 
@@ -1048,6 +1109,101 @@ mod tests {
                     assert!(!text.value.is_empty(), "{input:?}");
                 }
             }
+            // The live query is the typed text, less its last clause when
+            // that is a short prefix. (An operator name left at the end,
+            // `in:`, is then no clause at all, where it was text before
+            // the space.)
+            let live = live_query(&input);
+            assert!(input.trim().starts_with(live), "{input:?}");
+            let kept = SearchQuery::parse(live).clauses;
+            if live == input.trim() {
+                assert_eq!(kept, query.clauses, "{input:?}");
+            } else {
+                assert!(kept.len() < query.clauses.len(), "{input:?}");
+                assert_eq!(kept, query.clauses[..kept.len()], "{input:?}");
+                assert!(
+                    query
+                        .clauses
+                        .last()
+                        .is_some_and(SearchClause::is_short_prefix),
+                    "{input:?}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn typing_holds_back_a_trailing_short_prefix() {
+        // A trailing word of one or two characters waits; the completed
+        // words run.
+        assert_eq!(live_query("budget r"), "budget");
+        assert_eq!(live_query("budget re"), "budget");
+        assert_eq!(live_query("budget rev"), "budget rev");
+        assert_eq!(live_query("budget"), "budget");
+        // A space after it does not complete it.
+        assert_eq!(live_query("budget r "), "budget");
+        // Only a short word: nothing runs yet.
+        assert_eq!(live_query("b"), "");
+        assert_eq!(live_query("  re  "), "");
+        // Only the last word waits: an earlier one was finished.
+        assert_eq!(live_query("re budget"), "re budget");
+        assert_eq!(live_query("a b"), "a");
+        // Letters outside ASCII count as characters, not bytes.
+        assert_eq!(live_query("budget \u{e9}t"), "budget");
+        assert_eq!(live_query("budget \u{65e5}\u{672c}"), "budget");
+        assert_eq!(live_query("budget \u{e9}t\u{e9}"), "budget \u{e9}t\u{e9}");
+    }
+
+    #[test]
+    fn typing_holds_back_short_prefixes_of_every_text_kind() {
+        // A negated word and the text operators expand a prefix the same
+        // way, so they wait the same way.
+        assert_eq!(live_query("budget -r"), "budget");
+        assert_eq!(live_query("budget from:a"), "budget");
+        assert_eq!(live_query("budget to:al"), "budget");
+        assert_eq!(live_query("budget SUBJECT:q"), "budget");
+        assert_eq!(live_query("budget from:ali"), "budget from:ali");
+        // The index matches the last token of a word as the prefix.
+        assert_eq!(live_query("budget from:bob@ex"), "budget");
+        assert_eq!(live_query("budget o'n"), "budget");
+        assert_eq!(live_query("budget q3-r"), "budget");
+        assert_eq!(live_query("budget x-ray"), "budget x-ray");
+        // An operator still being typed is text until it parses.
+        assert_eq!(live_query("budget is:u"), "budget");
+        assert_eq!(live_query("budget before:2"), "budget");
+    }
+
+    #[test]
+    fn typing_runs_what_is_not_a_short_prefix_at_once() {
+        for query in [
+            // A phrase matches whole words, not a prefix.
+            "budget \"r",
+            "budget \"budget r\"",
+            "budget from:\"a\"",
+            // Not text: no index lookup at all.
+            "budget in:ab",
+            "budget is:read",
+            "budget has:attachment",
+            "budget after:7d",
+            // Nothing searchable, or not a clause.
+            "budget .",
+            "budget -",
+            "budget from:",
+        ] {
+            assert_eq!(live_query(query), query, "{query}");
+        }
+        let short = |query: &str| {
+            SearchQuery::parse(query)
+                .clauses
+                .last()
+                .is_some_and(SearchClause::is_short_prefix)
+        };
+        assert!(short("r"));
+        assert!(short("-re"));
+        assert!(short("to:x"));
+        assert!(!short("rev"));
+        assert!(!short("\"r\""));
+        assert!(!short("in:x"));
+        assert!(!short("is:read"));
     }
 }
